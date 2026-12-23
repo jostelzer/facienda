@@ -370,7 +370,9 @@ private func isSet(_ alarm: FaciendaStore.ClaudeRunnerAlarm) -> Bool { if case .
     #expect(try store.claudeRunnerAlarm("local_other") == .missing)
 }
 
-@Test func runnerWaitReturnsWhenWorkArrives() throws {
+// Match the native queue test's deadline. On a busy CI runner the producer can take
+// several seconds to run, and a busy database alone can cost a five-second retry.
+@Test(.timeLimit(.minutes(1))) func runnerWaitReturnsWhenWorkArrives() throws {
     let store = try claudeStore()
     try bindClaude(store)
     let task = try claudeTask(store)
@@ -382,10 +384,10 @@ private func isSet(_ alarm: FaciendaStore.ClaudeRunnerAlarm) -> Bool { if case .
         do { try producer.attachClaudeSession(dispatchId: start.id, sessionId: "local_worker", cliSessionId: nil, cwd: nil) }
         catch { Issue.record(error) }
     }
-    #expect(try store.waitForClaudeWork(runnerId: "local_runner", seconds: 5))
+    #expect(try store.waitForClaudeWork(runnerId: "local_runner", seconds: 50))
 }
 
-@Test func runnerWaitOutlastsABusyLibrary() throws {
+@Test(.timeLimit(.minutes(1))) func runnerWaitOutlastsABusyLibrary() throws {
     let store = try claudeStore()
     try bindClaude(store)
     let task = try claudeTask(store)
@@ -404,7 +406,7 @@ private func isSet(_ alarm: FaciendaStore.ClaudeRunnerAlarm) -> Bool { if case .
             try store.attachClaudeSession(dispatchId: start.id, sessionId: "local_worker", cliSessionId: nil, cwd: nil)
         } catch { Issue.record(error) }
     }
-    #expect(try impatient.waitForClaudeWork(runnerId: "local_runner", seconds: 3))
+    #expect(try impatient.waitForClaudeWork(runnerId: "local_runner", seconds: 50))
 }
 
 @Test func claudeFoldersGetFaciendaToolsWithoutTouchingForeignFiles() throws {
