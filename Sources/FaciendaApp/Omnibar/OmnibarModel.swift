@@ -13,7 +13,10 @@ import FaciendaBridge
 
     let model: AppModel
     @ObservationIgnored weak var workspaces: WorkspaceController?
-    var query = ""
+    var query = "" {
+        didSet { queryHasWords = query.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) } }
+    }
+    private var queryHasWords = false
     var dismissed = false
     var sections: [OmnibarSection] = []
     var highlighted = OmnibarModel.startID
@@ -45,7 +48,8 @@ import FaciendaBridge
     /// Files going with tasks that left the bar and are still being placed or made.
     @ObservationIgnored private var launching: [URL] = []
     /// The reading of a text the model is working on, shared by the bar's reading and a task waiting for its place.
-    @ObservationIgnored private var inFlight: (text: String, task: Task<BarReader.Reading?, Never>)?
+    private typealias Interpretation = (reading: BarReader.Reading?, home: BarPlace?)
+    @ObservationIgnored private var inFlight: (text: String, task: Task<Interpretation, Never>)?
     @ObservationIgnored private var chats: [ChatResult] = []
     @ObservationIgnored private var chatsQuery = ""
     @ObservationIgnored private let taskSearch = OmnibarSearch()
@@ -74,7 +78,11 @@ import FaciendaBridge
 
     /// A group's sheet is only for writing a task in that group. Its text is its own: the bar keeps showing what was
     /// typed there, and nothing in the sheet is read, searched or found.
-    var sheetText = ""
+    var sheetText = "" {
+        didSet { sheetHasWords = sheetText.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) } }
+    }
+    private var sheetHasWords = false
+    private var hasWords: Bool { model.spotlitGroup == nil ? queryHasWords : sheetHasWords }
     /// The text being worked on: the sheet's while one is up, otherwise the bar's.
     var text: String {
         get { model.spotlitGroup != nil ? sheetText : query }
@@ -97,7 +105,7 @@ import FaciendaBridge
     }
 
     /// What the reading model made of a text, and when it came back. It counts only while the bar still holds that text.
-    private(set) var modelRead: (text: String, reading: BarReader.Reading, at: Date)?
+    private(set) var modelRead: (text: String, reading: BarReader.Reading, home: BarPlace?, at: Date)?
     /// The text the model is reading now, or will once typing pauses.
     private(set) var readingText: String?
     /// Return is waiting for the model's reading before it does anything.
@@ -136,10 +144,10 @@ import FaciendaBridge
     /// What Return will do, when that is anything but starting the text as a new task. It follows the highlighted
     /// result while they show, so moving through them reads out each one's action. A group's sheet speaks for itself.
     var reading: BarReading? {
-        let text = trimmed
         // A line from Goals knows where its task starts, and says so before anything is typed.
         if let aim, model.spotlitGroup == nil { return .start(at: aim.place) }
-        guard !text.isEmpty, model.spotlitGroup == nil, !finding else { return nil }
+        guard model.spotlitGroup == nil, !finding, queryHasWords else { return nil }
+        let text = trimmed
         let reading: BarReading
         if let offered, offered.text == text { reading = .task(offered.task, message: offered.message) }
         else if isOpen, resultsText == text, let item = items.first(where: { $0.id == highlighted }) { reading = self.reading(of: item, text) }
@@ -181,17 +189,17 @@ import FaciendaBridge
     static let sourcePrefix = "source:"
     /// While a group is lit, typing writes its next task: no results hang over the lit card. Detail for a line from
     /// Goals is not a search either.
-    var isOpen: Bool { !dismissed && !trimmed.isEmpty && model.spotlitGroup == nil && aim == nil }
+    var isOpen: Bool { !dismissed && model.spotlitGroup == nil && aim == nil && queryHasWords }
     var items: [OmnibarItem] { sections.flatMap(\.items) }
     /// A demo snapshot draws Start as it looks with text in the field.
-    var canStart: Bool { !trimmed.isEmpty && (!model.demo || CommandLine.arguments.contains("--snapshot")) && !model.dispatching && !model.capturing && !submitting }
+    var canStart: Bool { hasWords && (!model.demo || CommandLine.arguments.contains("--snapshot")) && !model.dispatching && !model.capturing && !submitting }
     /// A group's sheet can keep the task in the group's plan instead. Unsorted has no plan, and a plan line holds text only.
     var canPlan: Bool {
-        !trimmed.isEmpty && !model.demo && !submitting && attachments.isEmpty && followUp == nil
+        hasWords && !model.demo && !submitting && attachments.isEmpty && followUp == nil
             && (model.groups.contains { $0.id == model.spotlitGroup } || model.spotlitGroup == AppModel.newGroupSheet)
     }
     /// The new group's sheet with a name and no task: Start just makes the group.
-    var makesGroupOnly: Bool { model.spotlitGroup == AppModel.newGroupSheet && trimmed.isEmpty && attachments.isEmpty }
+    var makesGroupOnly: Bool { model.spotlitGroup == AppModel.newGroupSheet && !sheetHasWords && attachments.isEmpty }
     var canMakeGroup: Bool { makesGroupOnly && !newGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.demo && !submitting }
 
     // MARK: Results
@@ -210,9 +218,18 @@ import FaciendaBridge
         rebuild(text, hits: hits, picking: false)
     }
 
+    /// The bar's own words, also while a group's sheet is up: they are what searches again once it folds.
+    private var barWords: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// Takes over the text and files of the bar in the workspace just left.
+    func carryOn(from bar: OmnibarModel) {
+        query = bar.query; attachments = bar.attachments
+        model.setSearchAside(barWords)
+    }
+
     private func refreshTasks(debounce: Bool = true) async -> [TaskHit]? {
         guard !Task.isCancelled else { return nil }
         refreshRevision += 1
+        model.startSearch(barWords)
         let text = trimmed
         guard !text.isEmpty else {
             taskSearch.cancel(); resultsText = ""; lastHits = []; lastDuplicate = nil; taskPlaces = [:]
@@ -234,7 +251,7 @@ import FaciendaBridge
             guard let found = await taskSearch.find(text, in: model.store, extraTaskIDs: offered.map { [$0.task.id] } ?? [], debounce: debounce),
                   !Task.isCancelled, trimmed == text, !wraps, aim == nil, model.spotlitGroup == nil else { return nil }
             hits = found.hits; lastDuplicate = found.duplicate; matchesHere = found.matchesHere; taskPlaces = found.places
-            let search = model.destination == .dashboard && !found.boardMatches.isEmpty ? text : ""
+            let search = model.destination == .dashboard && model.narrowsBoard(text, matching: found.boardMatches) ? text : ""
             model.filterBoard(search, matching: found.boardMatches)
         }
         if TaskLookup.asksForEarlier(text) { model.warmFinder() }
@@ -278,7 +295,7 @@ import FaciendaBridge
         // of them, so the plain start row steps aside.
         if let route, let place = route.place, let other = route.alternative {
             var places = [place, other]
-            if let home = model.barPlaces().first(where: { $0.workspaceID == model.workspaceID && $0.groupID == nil }), !places.contains(home) { places.append(home) }
+            if let home = modelRead?.home, !places.contains(where: { $0.workspaceID == home.workspaceID && $0.groupID == nil }) { places.append(home) }
             result[0].items.removeAll { $0.id == Self.startID }
             if result[0].items.isEmpty { result.removeFirst() }
             result.insert(OmnibarSection(id: "place", title: "Where does it go?",
@@ -535,7 +552,11 @@ import FaciendaBridge
             let answer = await model.findEarlierTask(text)
             // Typing on while it looked makes the answer stale.
             guard trimmed == text else { finding = false; return }
-            guard answer?.intent != .new, let task = answer?.task ?? localPick(text) else { await offerChatOrStart(text); return }
+            if answer?.intent == .new { await offerChatOrStart(text); return }
+            var task = answer?.task
+            if task == nil { task = await localPick(text) }
+            guard trimmed == text else { finding = false; return }
+            guard let task else { await offerChatOrStart(text); return }
             finding = false
             // Even a sure answer waits for one more Enter: a model chose the task and wrote what goes to it.
             offered = (task, answer?.message ?? "", text)
@@ -586,8 +607,11 @@ import FaciendaBridge
                                            "before", "ago", "while", "had", "was", "were", "about", "fixing", "fix", "work", "worked"]
 
     /// Without the model: the best task matching every word that counts, if the words found one.
-    private func localPick(_ text: String) -> FaciendaTask? {
-        ((try? model.store.lookUpTasks(text, limit: 1)) ?? []).first.flatMap { $0.complete ? $0.task : nil }
+    private func localPick(_ text: String) async -> FaciendaTask? {
+        let store = model.store
+        return await Task.detached(priority: .userInitiated) {
+            ((try? store.lookUpTasks(text, limit: 1)) ?? []).first.flatMap { $0.complete ? $0.task : nil }
+        }.value
     }
 
     // MARK: Reading
@@ -596,15 +620,15 @@ import FaciendaBridge
     private func scheduleRead(_ text: String, matched: Bool) {
         if modelRead?.text == text { return }
         readTask?.cancel()
-        let answersQuestion = model.tasks.contains { task in
-            model.pendingQuestion(for: task).map { question in
-                let words = Set(TaskLookup.terms(question.question + " " + question.options.joined(separator: " ")))
-                return !words.isDisjoint(with: TaskLookup.terms(text))
-            } ?? false
-        }
         guard text.count <= 500, followUp == nil, attachments.isEmpty, typedAgain == nil, Self.rememberText(text) == nil,
-              Self.codexThreadID(text) == nil, ClaudeDesktop.sessionID(inLink: text) == nil, !TaskLookup.asksForEarlier(text),
-              BarReader.worthReading(text, matchesTasks: matched, matchesQuestion: answersQuestion, routes: routes) else { readingText = nil; return }
+              Self.codexThreadID(text) == nil, ClaudeDesktop.sessionID(inLink: text) == nil, !TaskLookup.asksForEarlier(text) else { readingText = nil; return }
+        if !BarReader.worthReading(text, matchesTasks: matched, routes: routes) {
+            let words = Set(TaskLookup.terms(text))
+            guard !words.isEmpty, model.tasks.contains(where: { task in
+                guard let question = model.pendingQuestion(for: task) else { return false }
+                return !words.isDisjoint(with: TaskLookup.terms(question.question + " " + question.options.joined(separator: " ")))
+            }) else { readingText = nil; return }
+        }
         readingText = text
         model.warmReader()
         readTask = Task { [weak self] in
@@ -620,12 +644,12 @@ import FaciendaBridge
         readingNow = false
         guard !Task.isCancelled, trimmed == text else { return }
         readingText = nil
-        modelRead = (text, result ?? BarReader.Reading(kind: .new), Date())
+        modelRead = (text, result.reading ?? BarReader.Reading(kind: .new), result.home, Date())
         rebuild(text, hits: lastHits, picking: false)
     }
 
     /// The model's reading of a text: the one under way for it, or a new one.
-    private func reading(of text: String) -> Task<BarReader.Reading?, Never> {
+    private func reading(of text: String) -> Task<Interpretation, Never> {
         if let inFlight, inFlight.text == text { return inFlight.task }
         let task = Task { [model] in await model.readBar(text) }
         inFlight = (text, task)
@@ -636,7 +660,7 @@ import FaciendaBridge
     private func placed(_ text: String) async -> BarReader.Reading? {
         let reading = reading(of: text)
         return await withTaskGroup(of: BarReader.Reading?.self) { group in
-            group.addTask { await reading.value }
+            group.addTask { await reading.value.reading }
             group.addTask { try? await Task.sleep(for: .seconds(15)); return nil }
             let first = await group.next() ?? nil
             group.cancelAll()
@@ -723,6 +747,7 @@ import FaciendaBridge
             return
         }
         finish()
+        workspaces?.cancelSwitch()
         model.bringBack(task, into: group, message: message)
         // A task that was never closed is only opened.
         let open = task.state.isOpen

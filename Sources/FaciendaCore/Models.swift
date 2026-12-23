@@ -54,17 +54,19 @@ public enum AgentProvider: String, Codable, CaseIterable, Sendable, DatabaseValu
     }
 }
 
-/// What a new task chat runs on: model, reasoning effort and Fast mode. The model decides the agent app.
+/// What a new task chat runs on: model, reasoning effort and Fast or Ultrafast. The model decides the agent app.
 public struct TaskModelChoice: Codable, Equatable, Sendable {
     public struct Model: Equatable, Sendable {
         public let id: String
         public let name: String
         public let provider: AgentProvider
         public let offersFast: Bool
+        /// Codex's faster tier above Fast, where the model has one.
+        public var offersUltrafast = false
     }
     public static let catalog: [Model] = [
-        Model(id: "gpt-6.2-astra", name: "GPT-6.2 Astra", provider: .codex, offersFast: true),
-        Model(id: "gpt-6.2-sol", name: "GPT-6.2 Sol", provider: .codex, offersFast: true),
+        Model(id: "gpt-6.3-astra", name: "GPT-6.3 Astra", provider: .codex, offersFast: true),
+        Model(id: "gpt-6.2-sol", name: "GPT-6.2 Sol", provider: .codex, offersFast: true, offersUltrafast: true),
         Model(id: "gpt-6-luna", name: "GPT-6 Luna", provider: .codex, offersFast: true),
         Model(id: "claude-fable-5-2", name: "Fable 5.2", provider: .claude, offersFast: false),
         Model(id: "claude-opus-5-5", name: "Opus 5.5", provider: .claude, offersFast: true),
@@ -72,23 +74,26 @@ public struct TaskModelChoice: Codable, Equatable, Sendable {
         Model(id: "claude-haiku-5-5", name: "Haiku 5.5", provider: .claude, offersFast: false)
     ]
     /// Models the catalog swapped for a newer one. Tasks that ran on one keep its name; saved choices move to the successor.
-    static let retired: [String: (name: String, successor: String)] = [
-        "claude-fable-5-1": ("Fable 5.1", "claude-fable-5-2"),
-        "gpt-6-astra": ("GPT-6 Astra", "gpt-6.2-astra"),
-        "gpt-6.1-sol": ("GPT-6.1 Sol", "gpt-6.2-sol")
+    /// List newer versions first so their remembered settings take precedence.
+    static let retired: [(id: String, name: String, successor: String)] = [
+        ("claude-fable-5-1", "Fable 5.1", "claude-fable-5-2"),
+        ("gpt-6.2-astra", "GPT-6.2 Astra", "gpt-6.3-astra"),
+        ("gpt-6-astra", "GPT-6 Astra", "gpt-6.3-astra"),
+        ("gpt-6.1-sol", "GPT-6.1 Sol", "gpt-6.2-sol")
     ]
     public static func models(for provider: AgentProvider) -> [Model] { catalog.filter { $0.provider == provider } }
     public static func name(of model: String) -> String {
-        catalog.first { $0.id == model }?.name ?? retired[model]?.name ?? model
+        catalog.first { $0.id == model }?.name ?? retired.first { $0.id == model }?.name ?? model
     }
     /// The model a saved choice of `model` runs on now.
-    public static func current(_ model: String) -> String { retired[model]?.successor ?? model }
+    public static func current(_ model: String) -> String { retired.first { $0.id == model }?.successor ?? model }
     /// Remembered settings for a retired model carry over to its successor, unless the successor has its own.
     public static func current(_ remembered: [String: TaskModelChoice]) -> [String: TaskModelChoice] {
         var settings = remembered
-        for (old, choice) in remembered where retired[old] != nil {
-            settings[old] = nil
-            if settings[current(old)] == nil { settings[current(old)] = choice.current }
+        for old in retired {
+            if let choice = settings.removeValue(forKey: old.id), settings[old.successor] == nil {
+                settings[old.successor] = choice.current
+            }
         }
         return settings
     }
@@ -112,6 +117,8 @@ public struct TaskModelChoice: Codable, Equatable, Sendable {
         }
     }
     public static let fastTier = fastTier(for: .codex)
+    /// Codex's Ultrafast tier, saved like Fast's.
+    public static let ultrafastTier = "ultrafast"
     public static let standard = TaskModelChoice(model: "gpt-6.2-sol", effort: "high", fast: false)
     public static let claudeStandard = TaskModelChoice(model: "claude-opus-5-5", effort: "high", fast: false)
     public static func standard(for provider: AgentProvider) -> TaskModelChoice {
@@ -120,25 +127,48 @@ public struct TaskModelChoice: Codable, Equatable, Sendable {
 
     public var model: String
     public var effort: String
-    public var fast: Bool
+    /// Fast or faster. Switching it off drops Ultrafast too, so every place that ends Fast ends both.
+    public var fast: Bool { didSet { if !fast { ultrafast = false } } }
+    /// Ultrafast rather than Fast, on a model that offers it. Only counts while `fast` is on.
+    public var ultrafast = false
 
-    public init(model: String, effort: String, fast: Bool) {
-        self.model = model; self.effort = effort; self.fast = fast
+    public init(model: String, effort: String, fast: Bool, ultrafast: Bool = false) {
+        self.model = model; self.effort = effort; self.fast = fast; self.ultrafast = fast && ultrafast
+    }
+    /// Choices saved before Ultrafast have no such key.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(model: try values.decode(String.self, forKey: .model), effort: try values.decode(String.self, forKey: .effort),
+                  fast: try values.decode(Bool.self, forKey: .fast), ultrafast: try values.decodeIfPresent(Bool.self, forKey: .ultrafast) ?? false)
     }
     public var details: Model? { Self.catalog.first { $0.id == model } }
     public var provider: AgentProvider { Self.provider(ofModel: model) }
     public var name: String { Self.name(of: model) }
     /// This choice on the model it runs on now, with its reasoning kept.
-    public var current: TaskModelChoice { TaskModelChoice(model: Self.current(model), effort: effort, fast: fast) }
+    public var current: TaskModelChoice { TaskModelChoice(model: Self.current(model), effort: effort, fast: fast, ultrafast: ultrafast) }
     public var offersFast: Bool { details?.offersFast ?? false }
+    public var offersUltrafast: Bool { details?.offersUltrafast ?? false }
+    /// Ultrafast is on and this model has it.
+    public var isUltrafast: Bool { fast && ultrafast && offersUltrafast }
+    /// The speed as the chooser names it, or nil at standard speed.
+    public var speedName: String? { isUltrafast ? "Ultrafast" : fast && offersFast ? "Fast" : nil }
+    /// One click on the bolt: off, Fast, then Ultrafast where the model has it, then off again.
+    public func nextSpeed() -> TaskModelChoice {
+        var next = self
+        if !fast { next.fast = true; next.ultrafast = false }
+        else if offersUltrafast && !ultrafast { next.ultrafast = true }
+        else { next.fast = false }
+        return next
+    }
     public static func provider(ofModel model: String) -> AgentProvider {
         catalog.first { $0.id == model }?.provider ?? (model.hasPrefix("claude") ? .claude : .codex)
     }
     /// Switching models keeps the reasoning level when the new model's app offers it, and drops Fast where it is unavailable.
     public func choosing(_ model: String) -> TaskModelChoice {
-        var next = TaskModelChoice(model: model, effort: effort, fast: fast)
+        var next = TaskModelChoice(model: model, effort: effort, fast: fast, ultrafast: ultrafast)
         if !Self.efforts(for: next.provider).contains(effort) { next.effort = "high" }
         if !next.offersFast { next.fast = false }
+        if !next.offersUltrafast { next.ultrafast = false }
         return next
     }
     /// Switching back to a model brings back the reasoning and Fast it last had, kept valid for that model.
@@ -147,7 +177,9 @@ public struct TaskModelChoice: Codable, Equatable, Sendable {
         return last.choosing(model)
     }
     /// The saved service tier for this choice, or nil at standard speed.
-    public var serviceTier: String? { fast && offersFast ? Self.fastTier(for: provider) : nil }
+    public var serviceTier: String? {
+        isUltrafast ? Self.ultrafastTier : fast && offersFast ? Self.fastTier(for: provider) : nil
+    }
 }
 
 public struct FaciendaTask: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable, Sendable {

@@ -55,6 +55,110 @@ nonisolated(unsafe) private var scratchSuites: [String] = []
     #expect(library == home.store.url)
 }
 
+@MainActor @Test func libraryChangesRefreshTheVisibleBoardAndCachedSwitchCatchesUp() async throws {
+    let (controller, _) = try controller()
+    let home = try #require(controller.model), homeWorkspace = try #require(controller.current)
+    #expect(controller.create(name: "Away"))
+    let away = try #require(controller.model)
+    controller.startBoardUpdates()
+
+    let onHome = try home.store.create(FaciendaTask(title: "Added offscreen"))
+    let onAway = try away.store.create(FaciendaTask(title: "Added on the visible board"))
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(3)
+    while away.tasksByID[onAway.id] == nil && clock.now < deadline {
+        try await clock.sleep(for: .milliseconds(20))
+    }
+    #expect(away.tasksByID[onAway.id]?.title == onAway.title)
+    #expect(home.tasksByID[onHome.id] == nil)
+
+    #expect(await controller.switchTo(homeWorkspace))
+    #expect(controller.model === home)
+    #expect(home.tasksByID[onHome.id] == nil)
+    let switched = clock.now + .seconds(3)
+    while home.tasksByID[onHome.id] == nil && clock.now < switched {
+        try await clock.sleep(for: .milliseconds(20))
+    }
+    #expect(home.tasksByID[onHome.id]?.title == onHome.title)
+}
+
+@MainActor @Test func firstWorkspaceSwitchRestoresTheSavedOpenTaskWithItsResult() async throws {
+    let (controller, _) = try controller()
+    let home = try #require(controller.model)
+    let library = home.store.library
+    let away = try library.createWorkspace(name: "Away")
+    let store = library.scoped(to: away.id)
+    let task = try store.create(FaciendaTask(title: "Already open", state: .needsMe))
+    try store.saveResult(taskId: task.id, text: "Saved answer")
+    let key = AppModel.boardStorageKey(for: store)
+    AppModel.saveOpenedTask(task.id, for: key)
+    defer { AppModel.saveOpenedTask(nil, for: key) }
+    controller.reload()
+
+    let cancelled = Task { await controller.switchTo(away) }
+    cancelled.cancel()
+    #expect(!(await cancelled.value))
+    #expect(controller.model === home)
+
+    #expect(await controller.switchTo(away))
+    #expect(controller.current?.id == away.id)
+    #expect(controller.model?.selectedTask?.id == task.id)
+    #expect(controller.model?.result == "Saved answer")
+}
+
+/// Board reads that wait until the test lets them go, and how many were started.
+private actor HeldReads {
+    private(set) var started = 0
+    private var released = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    func read(_ store: FaciendaStore, _ selection: String?) async throws -> BoardSnapshot {
+        started += 1
+        if !released { await withCheckedContinuation { waiting.append($0) } }
+        return try BoardSnapshot(store: store, selection: selection, restoringSelection: true)
+    }
+    func release() { released = true; waiting.forEach { $0.resume() }; waiting = [] }
+    func waitForRead() async throws {
+        let clock = ContinuousClock(), deadline = clock.now + .seconds(3)
+        while started == 0 && clock.now < deadline { try await clock.sleep(for: .milliseconds(5)) }
+        try #require(started > 0)
+    }
+}
+
+@MainActor @Test func clickingAWaitingWorkspaceAgainKeepsItsFirstRead() async throws {
+    let (controller, _) = try controller()
+    let away = try #require(controller.model).store.library.createWorkspace(name: "Away")
+    controller.reload()
+    let reads = HeldReads()
+    controller.readBoard = { try await reads.read($0, $1) }
+
+    let first = Task { await controller.switchTo(away) }
+    try await reads.waitForRead()
+    let again = Task { await controller.switchTo(away) }
+    try await Task.sleep(for: .milliseconds(100))
+    await reads.release()
+    _ = await first.value
+    #expect(await again.value)
+    #expect(controller.current?.id == away.id)
+    #expect(await reads.started == 1)
+}
+
+@MainActor @Test func showingATaskHereDropsAWaitingSwitch() async throws {
+    let (controller, _) = try controller()
+    let home = try #require(controller.model), library = home.store.library
+    let away = try library.createWorkspace(name: "Away")
+    let task = try home.store.create(FaciendaTask(title: "Here"))
+    controller.reload(); home.refresh()
+    let reads = HeldReads()
+    controller.readBoard = { try await reads.read($0, $1) }
+
+    let waiting = Task { await controller.switchTo(away) }
+    try await reads.waitForRead()
+    controller.goals.show(try #require(home.tasksByID[task.id]))
+    await reads.release()
+    #expect(!(await waiting.value))
+    #expect(controller.model === home)
+}
+
 @MainActor @Test func archivingAWorkspaceStopsItsModelAndRestoreBringsItsWorkBack() async throws {
     let (controller, _) = try controller()
     let home = try #require(controller.model)
@@ -334,11 +438,15 @@ private struct FakePicturePainter: CoverPainting {
     let line = try library.addGoalLine("Better light at the desk", to: sub.id)
     let found = try home.store.create(FaciendaTask(title: "Compare desk lighting options"))
     goals.open()
+    #expect(goals.isOpen && goals.guesses.isEmpty)
+    await goals.guessTask?.value
     // Board work that fits the line is only offered. It is under the line once the user keeps it.
     let guess = try #require(goals.guesses(line: line.id).first)
     #expect(guess.task.id == found.id && goals.entries(of: sub.id).first?.isPlanned == true)
     goals.keep(guess)
     #expect(goals.guesses.isEmpty && goals.entries(of: sub.id).first?.work.map(\.task?.id) == [found.id])
+    await goals.guessTask?.value
+    #expect(!goals.guesses.contains { $0.task.id == found.id })
     // The line goes to the bar, and what is typed there starts one more task under it. The line stays as written.
     let item = try #require(goals.items.first { $0.line.id == line.id })
     let place = BarPlace(workspaceID: home.workspaceID, workspaceName: "Home")

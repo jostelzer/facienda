@@ -8,11 +8,17 @@ import FaciendaCore
     @State private var showSetup = false
     private let updater = AppUpdater.shared
     private let demo: Bool
+    private let antigravityLab: Bool
     private var model: AppModel? { workspaces.model }
     init() {
+        #if DEBUG
+        antigravityLab = CommandLine.arguments.contains(AntigravityLabModel.argument)
+        #else
+        antigravityLab = false
+        #endif
         demo = CommandLine.arguments.contains("--demo") || CommandLine.arguments.contains("--snapshot")
-        let needsSetup = !demo && (!UserDefaults.standard.bool(forKey: "setupCompleted") || !LibraryHome.exists)
-        _workspaces = State(initialValue: WorkspaceController(demo: demo, load: !needsSetup))
+        let needsSetup = !antigravityLab && !demo && (!UserDefaults.standard.bool(forKey: "setupCompleted") || !LibraryHome.exists)
+        _workspaces = State(initialValue: WorkspaceController(demo: demo, load: !needsSetup && !antigravityLab))
         if needsSetup {
             _showSetup = State(initialValue: true)
         }
@@ -26,9 +32,13 @@ import FaciendaCore
         model?.showBoard(destination)
     }
     var body: some Scene {
-        WindowGroup(demo ? "Facienda — Demo" : Bundle.main.bundleIdentifier == "org.facienda.mac.development" ? "Facienda — Development" : "Facienda", id: "main") {
+        WindowGroup(antigravityLab ? "Antigravity Lab" : demo ? "Facienda — Demo" : Bundle.main.bundleIdentifier == "org.facienda.mac.development" ? "Facienda — Development" : "Facienda", id: "main") {
             Group {
-                if showSetup {
+                if antigravityLab {
+                    #if DEBUG
+                    AntigravityLabView()
+                    #endif
+                } else if showSetup {
                     OnboardingView(setup: OnboardingModel(codex: workspaces.codex)) { workspace in
                         UserDefaults.standard.set(true, forKey: "setupCompleted")
                         workspaces.install(workspace); delegate.model = workspace; showSetup = false
@@ -58,14 +68,16 @@ import FaciendaCore
                     if url != nil { showSetup = false; UserDefaults.standard.set(true, forKey: "setupCompleted") }
                 }
                 .task {
+                    guard !antigravityLab else { return }
                     while !Task.isCancelled {
-                        workspaces.reload()
+                        await workspaces.pollSidebar()
                         do { try await Task.sleep(for: .seconds(5)) } catch { return }
                     }
                 }
         }
         // A first window fills most of the screen; afterwards macOS remembers the size the user gave it.
         .defaultWindowPlacement { _, context in
+            if antigravityLab { return WindowPlacement(size: CGSize(width: 680, height: 620)) }
             let screen = context.defaultDisplay.visibleRect.size
             return WindowPlacement(size: CGSize(width: (screen.width * 0.9).rounded(), height: (screen.height * 0.9).rounded()))
         }

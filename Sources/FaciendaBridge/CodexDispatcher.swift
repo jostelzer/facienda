@@ -78,8 +78,7 @@ public actor CodexDispatcher {
         return true
     }
 
-    /// Chats started before Facienda named their project have none. Codex's phone app then lists each one under
-    /// its task folder's ID, so they join the Facienda project here. Only chats in task folders are touched.
+    /// Chats started before Facienda named their project have none. Only chats in task folders are touched.
     func fileTaskChats() async {
         guard let project = try? store.workspaceSetup()?.projectId else { return }
         // Built from the names, since a listing may resolve symlinks and Codex matches folders exactly.
@@ -136,6 +135,22 @@ public actor CodexDispatcher {
         }
     }
 
+    func startParameters(for taskID: String, delivery: JSONValue) -> JSONValue {
+        let folder = delivery["workingFolder"].string ?? delivery["targetProject"]["path"].string ?? store.workFolder.path
+        var params: [String: JSONValue] = ["cwd": .string(folder)]
+        if store.isAutomaticWorkingDirectory(folder, taskID: taskID) {
+            // Mobile can group chats by cwd even with a project ID. Keep the task folder
+            // in the prompt and as the workspace root for Codex's permission profile.
+            params["cwd"] = .string(store.nativeProjectDirectory.path)
+            params["runtimeWorkspaceRoots"] = .array([.string(store.taskFolder(taskID).path)])
+        }
+        if let project = delivery["targetProject"]["id"].string { params["projectId"] = .string(project) }
+        if let model = delivery["workerModel"].string { params["model"] = .string(model) }
+        if let tier = delivery["workerServiceTier"].string { params["serviceTier"] = .string(tier) }
+        if let approvalPolicy { params["approvalPolicy"] = .string(approvalPolicy) }
+        return .object(params)
+    }
+
     private func send(_ id: String) async throws {
         guard let item = try store.dispatches().first(where: { $0.id == id }) else { throw StoreError.notFound }
         // A model picked just before this message is set first, so the message runs on it.
@@ -150,14 +165,8 @@ public actor CodexDispatcher {
         do {
             if thread == nil {
                 guard let executable else { throw BridgeError.unavailable }
-                let folder = delivery["workingFolder"].string ?? delivery["targetProject"]["path"].string ?? store.workFolder.path
-                var params: [String: JSONValue] = ["cwd": .string(folder)]
-                // Codex's phone app groups chats by their project, not by a folder inside one, so name the project.
-                if let project = delivery["targetProject"]["id"].string { params["projectId"] = .string(project) }
-                if let model = delivery["workerModel"].string { params["model"] = .string(model) }
-                if let tier = delivery["workerServiceTier"].string { params["serviceTier"] = .string(tier) }
-                if let approvalPolicy { params["approvalPolicy"] = .string(approvalPolicy) }
-                thread = try await CodexAppDelivery.create(executable: executable, params: .object(params), title: title, effort: delivery["workerReasoningEffort"].string)
+                let params = startParameters(for: task.id, delivery: delivery)
+                thread = try await CodexAppDelivery.create(executable: executable, params: params, title: title, effort: delivery["workerReasoningEffort"].string)
             }
             try store.prepareCodexQueue(id, runnerId: Self.runnerId, threadId: thread!)
         } catch {

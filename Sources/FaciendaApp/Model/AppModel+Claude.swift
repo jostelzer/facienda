@@ -7,28 +7,16 @@ extension AppModel {
     func waitsForClaudeRunner(_ item: NativeDispatch) -> Bool {
         item.agent == .claude && ["start", nil].contains(item.kind) && item.state == "queued" && item.threadId == nil && !item.awaitsClaudeSend
     }
-    /// Claude starts waiting for the runner in any of the library's workspaces, not only this one: the runner
-    /// serves them all, so a task waiting where the user is not looking starts too.
-    func waitingClaudeStarts(in dispatches: [NativeDispatch], tasks: [FaciendaTask], workspaces: [Workspace]) -> [NativeDispatch] {
-        let live = Set(workspaces.map(\.id))
-        let open = Set(tasks.filter { $0.state.isOpen && $0.workspaceId.map(live.contains) ?? true }.map(\.id))
-        return dispatches.filter { open.contains($0.taskId) && waitsForClaudeRunner($0) && !claudeStartsHeld.contains($0.id) }
-    }
-    /// The next waiting start, read afresh, so one another window started meanwhile is not handed over twice.
-    private func nextWaitingClaudeStart() -> NativeDispatch? {
-        guard let dispatches = try? store.dispatches(), let tasks = try? store.library.tasks(),
-              let workspaces = try? store.library.workspaces() else { return nil }
-        return waitingClaudeStarts(in: dispatches, tasks: tasks, workspaces: workspaces).first
-    }
     /// Starts every waiting Claude task once the runner is awake, one at a time. A start the Claude app did not
     /// pick up waits for the user, so a stubborn one never loops.
     func startWaitingClaudeTasks() async {
         guard !demo, !startingWaitingClaude else { return }
         startingWaitingClaude = true
         defer { startingWaitingClaude = false }
-        while claudeRunner?.isAwake() == true, let item = nextWaitingClaudeStart() {
+        while claudeRunner?.isAwake() == true,
+              let item = try? store.queuedClaudeStarts().first(where: { !claudeStartsHeld.contains($0.id) }) {
             await startInClaude(item)
-            if let now = try? store.dispatches().first(where: { $0.id == item.id }), waitsForClaudeRunner(now) { claudeStartsHeld.insert(item.id) }
+            if let now = try? store.dispatch(item.id), waitsForClaudeRunner(now) { claudeStartsHeld.insert(item.id) }
         }
     }
     /// Tries a held start again, as the user asked.

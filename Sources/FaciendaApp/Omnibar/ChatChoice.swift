@@ -84,7 +84,11 @@ struct ChatChoice: View {
     private func bringBack(_ task: FaciendaTask) {
         close()
         guard omnibar.isElsewhere(task), let workspaces = omnibar.workspaces,
-              let home = workspaces.workspaces.first(where: { $0.id == task.workspaceId }) else { model.bringBack(task, into: nil); return }
+              let home = workspaces.workspaces.first(where: { $0.id == task.workspaceId }) else {
+            omnibar.workspaces?.cancelSwitch()
+            model.bringBack(task, into: nil)
+            return
+        }
         guard workspaces.open(home), let there = workspaces.model else { return }
         there.bringBack(there.tasksByID[task.id] ?? task, into: nil)
     }

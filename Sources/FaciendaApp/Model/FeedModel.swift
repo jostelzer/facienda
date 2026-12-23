@@ -68,9 +68,7 @@ import FaciendaCore
     func show(_ arrival: FeedArrival) {
         guard let task = arrival.task, let workspaces else { return }
         close()
-        if let home = workspaces.workspaces.first(where: { $0.id == task.workspaceId }), home.id != workspaces.current?.id {
-            guard workspaces.open(home) else { return }
-        }
+        guard workspaces.bringForward(task.workspaceId) else { return }
         guard let model = workspaces.model else { return }
         UserDefaults.standard.set("board", forKey: "dashboardMode")
         model.search = ""; model.destination = .dashboard

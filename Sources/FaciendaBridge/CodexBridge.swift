@@ -52,11 +52,19 @@ public actor CodexBridge {
     private var deadlines: [Int: Task<Void, Never>] = [:]
     private var nextID = 0
     private var generation = UUID()
+    private let strictJSONRPC: Bool
 
     /// Longest single message kept. Real linked histories can exceed 16 MiB because of tool output and images.
     private let maximumLineBytes: Int
 
-    public init(maximumLineBytes: Int = 64 * 1024 * 1024) { self.maximumLineBytes = maximumLineBytes }
+    public init(maximumLineBytes: Int = 64 * 1024 * 1024) {
+        self.maximumLineBytes = maximumLineBytes
+        strictJSONRPC = false
+    }
+    init(acp: Bool) {
+        maximumLineBytes = 64 * 1024 * 1024
+        strictJSONRPC = acp
+    }
     /// Messages from now on. Subscribe before sending a request whose notifications matter.
     public nonisolated var messages: AsyncStream<BridgeMessage> { subscribe() }
     public nonisolated func subscribe() -> AsyncStream<BridgeMessage> {
@@ -82,10 +90,16 @@ public actor CodexBridge {
         return (bundled + ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"]).first { FileManager.default.isExecutableFile(atPath: $0) }
     }
     public func connect(executable: String, arguments: [String] = ["app-server"]) async throws {
+        try await connectProcess(executable: executable, arguments: arguments)
+    }
+    func connectProcess(executable: String, arguments: [String], directory: URL? = nil,
+                        environment: [String: String]? = nil) async throws {
         disconnect()
         guard FileManager.default.isExecutableFile(atPath: executable) else { throw BridgeError.unavailable }
         let process = Process(), stdin = Pipe(), stdout = Pipe()
         process.executableURL = URL(fileURLWithPath: executable); process.arguments = arguments
+        process.currentDirectoryURL = directory
+        process.environment = environment
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = FileHandle.nullDevice
         let (chunks, continuation) = AsyncStream<Data>.makeStream()
         try process.run()
@@ -158,6 +172,17 @@ public actor CodexBridge {
             await self?.ended(generation)
         }
         do {
+            if strictJSONRPC {
+                let result = try await request("initialize", params: .object([
+                    "protocolVersion": .number(1), "clientCapabilities": .object([:]),
+                    "clientInfo": .object(["name": .string("facienda-development"), "version": .string("0.1.0")])
+                ]))
+                guard result["protocolVersion"].number == 1,
+                      result["agentCapabilities"]["sessionCapabilities"]["resume"].object != nil else {
+                    throw BridgeError.server("Antigravity must support ACP v1 and session resume.")
+                }
+                return
+            }
             _ = try await request("initialize", params: .object([
                 "clientInfo": .object(["name": .string("facienda"), "version": .string("0.1.0")]),
                 "capabilities": .object(["experimentalApi": .bool(true)])
@@ -199,8 +224,20 @@ public actor CodexBridge {
     }
     private func send(_ value: JSONValue) throws {
         guard let writer else { throw BridgeError.disconnected }
-        var data = try JSONEncoder().encode(value); data.append(10)
+        var message = value
+        if strictJSONRPC, var fields = value.object {
+            fields["jsonrpc"] = .string("2.0")
+            message = .object(fields)
+        }
+        var data = try JSONEncoder().encode(message); data.append(10)
         try writer(data)
+    }
+    func notify(_ method: String, params: JSONValue) throws {
+        try send(.object(["method": .string(method), "params": params]))
+    }
+    /// Place a local marker after the notifications already received from the server.
+    func markMessages(_ method: String, params: JSONValue) {
+        publish(.init(method: method, params: params, requestID: nil))
     }
     public func request(_ method: String, params: JSONValue = .object([:]), timeout: Duration = .seconds(20)) async throws -> JSONValue {
         guard writer != nil else { throw BridgeError.disconnected }

@@ -28,6 +28,26 @@ private func requestCount(_ bridge: CodexBridge, _ method: String) async throws 
     try await bridge.request("fixture/requests")["methods"].array?.filter { $0.string == method }.count ?? 0
 }
 
+@Test func automaticTaskChatsShareOneCodexFolderButKeepTheirOwnWorkspace() async throws {
+    let (store, bridge, dispatcher, reply) = try await dispatchFixture()
+    await bridge.disconnect()
+    let first = try #require(try store.dispatches(forTask: reply.taskId).first)
+    let delivery = try await DispatchPrompt.payload(first, store: store, base: "fixture")
+    let params = await dispatcher.startParameters(for: first.taskId, delivery: delivery)
+    let folder = store.taskFolder(first.taskId).path
+    #expect(params["cwd"].string == store.workFolder.path)
+    #expect(params["projectId"].string == "fixture-project")
+    #expect(params["runtimeWorkspaceRoots"] == .array([.string(folder)]))
+    #expect(delivery["workerPrompt"].string?.contains("Working folder: \(folder).") == true)
+
+    let chosen = JSONValue.object(["workingFolder": .string("/Users/someone/git/app"),
+                                   "targetProject": .object(["id": .string("app")])])
+    let project = await dispatcher.startParameters(for: first.taskId, delivery: chosen)
+    #expect(project["cwd"].string == "/Users/someone/git/app")
+    #expect(project["projectId"].string == "app")
+    #expect(project["runtimeWorkspaceRoots"] == .null)
+}
+
 @Test func dispatcherNeverAcquiresTheNativeAppsWriter() async throws {
     let (store, bridge, dispatcher, item) = try await dispatchFixture()
     await dispatcher.deliver(item)

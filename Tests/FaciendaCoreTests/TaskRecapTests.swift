@@ -15,6 +15,20 @@ private func turn(_ id: String, _ status: String = "completed", at minute: Doubl
     return CodexConversationTurn(id: id, status: status, startedAt: start, completedAt: status == "completed" ? start.addingTimeInterval(30) : nil, error: .null, items: items)
 }
 
+@Test(arguments: ["inProgress", "interrupted"])
+func unfinishedRepliesStayOutOfTheBoardAndOpenedTask(status: String) {
+    // Claude's latest text and a partial Codex answer can both arrive without a commentary phase.
+    let chat = CodexConversation(threadId: "chat", title: "", turns: [
+        turn("t1", at: 0, [user("u1", "Find a venue"), agent("a1", "The hall is available.")]),
+        turn("t2", status, at: 1, [user("u2", "How much?"), agent("a2", "Checking the rates.")])
+    ])
+    let end = ChatEnd(chat, originalRequest: "", dispatches: [])
+    #expect(end.said == "How much?" && end.answer == nil && end.answeredAt == nil)
+    let tail = ChatTail(chat, originalRequest: "", dispatches: [])
+    #expect(tail.exchanges.first?.answer == "The hall is available.")
+    #expect(tail.exchanges.last == .init(id: 1, said: "How much?"))
+}
+
 @Test func recapSourceReadsTheUsersOwnWordsAndTheFinalAnswer() throws {
     let start = NativeDispatch(id: UUID().uuidString, taskId: "task", state: "started", requestedAt: Date(), kind: "start")
     let reply = NativeDispatch(id: UUID().uuidString, taskId: "task", state: "started", requestedAt: Date(), kind: "reply", message: "Make five\nvariants")

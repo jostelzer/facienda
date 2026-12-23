@@ -395,29 +395,30 @@ struct WorkspaceSidebar: View {
     }
 
     /// The chosen tile's ring comes as the open one's fades and one board fades into the next, all starting at the click
-    /// and landing together, with no tile moving. Reading the workspace and building its board hold the first frame for a
-    /// moment.
-    private func choose(_ workspace: Workspace, _ workspaces: WorkspaceController) {
+    /// and landing together, with no tile moving. A new Board is ready before the motion starts.
+    private func choose(_ workspace: Workspace, _ workspaces: WorkspaceController, page: DashboardMode? = nil) {
+        func turn() { if let page { UserDefaults.standard.set(page.rawValue, forKey: "dashboardMode") } }
         // A click on the open workspace goes back to its board, folding away an opened task as its × does.
         if workspace.id == workspaces.current?.id {
+            turn()
             // The second click of a double-click, or a click made while a big board was still coming, still belongs to
             // the switch here: the task left open in this workspace stays open.
             if let switched, switched.id == workspace.id, let event = NSApp.currentEvent, event.timestamp - switched.at < 5,
                event.clickCount > 1 || ProcessInfo.processInfo.systemUptime - event.timestamp > 0.1 { return }
+            workspaces.cancelSwitch()
             model.search = ""; model.destination = .dashboard
             if model.selection != nil { withAnimation(TaskOpenLayer.motion(from: model.openedFrom)) { model.select(nil) } }
             return
         }
         guard !workspaces.demo else { return }
         switched = (workspace.id, ProcessInfo.processInfo.systemUptime)
-        withAnimation(reduceMotion ? Motion.fade : Motion.move) { workspaces.open(workspace) }
+        Task { if await workspaces.switchTo(workspace, animation: reduceMotion ? Motion.fade : Motion.move) { turn() } }
     }
 
     @ViewBuilder private func menu(_ workspace: Workspace, _ workspaces: WorkspaceController) -> some View {
         Button("Memory", systemImage: "book.closed") {
-            // The page switch is the window's, so the page shows once the workspace is open.
-            UserDefaults.standard.set(DashboardMode.memory.rawValue, forKey: "dashboardMode")
-            choose(workspace, workspaces)
+            // The page switch is the window's, so it waits until the workspace is open.
+            choose(workspace, workspaces, page: .memory)
         }
         Button("Edit workspace…", systemImage: "pencil") { workspaces.error = nil; workspaces.sheet = .edit(workspace) }
         let others = workspaces.ordered.filter { $0.id != workspace.id }

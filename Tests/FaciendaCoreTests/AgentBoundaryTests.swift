@@ -1,4 +1,27 @@
 import Foundation
+#if DEBUG
+@Test func antigravityTaskToolsBindTheUpdateToOneTask() throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "AntigravityTaskTools-\(UUID().uuidString)")
+    let store = try FaciendaStore(url: folder.appending(path: "tasks.sqlite"))
+    let own = try store.create(FaciendaTask(title: "Bound task"))
+    let other = try store.create(FaciendaTask(title: "Other task"))
+    let tool = try AntigravityTaskTools(store: store, taskID: own.id)
+    let otherHandle = try store.taskHandle(other.id)
+
+    #expect(AntigravityTaskTools.tools.map(\.name) == ["facienda_task_update"])
+    #expect(AntigravityTaskTools.tools.first?.schema["properties"]["taskId"] == .null)
+    #expect(throws: StoreError.self) {
+        try tool.call("facienda_task_update", arguments: .object(["taskId": .string(otherHandle), "outcome": .string("Denied")]))
+    }
+    #expect(throws: StoreError.self) {
+        try tool.call("facienda_task_search", arguments: .object(["query": .string("")]))
+    }
+    let receipt = try tool.call("facienda_task_update", arguments: .object(["outcome": .string("Recorded")]))
+    #expect(receipt == .object(["updated": .bool(true)]))
+    #expect(try store.handover(taskId: own.id)?.outcome == "Recorded")
+    #expect(try store.handover(taskId: other.id) == nil)
+}
+#endif
 import GRDB
 import Testing
 @testable import FaciendaCore
@@ -102,6 +125,7 @@ private let helper = "/Apps/facienda-mcp"
     // The agent answers in its own chat, in full, on a first delivery and on a reply; nothing asks it to save the answer.
     let reply = try DispatchPrompt.replyPrompt(NativeDispatch(id: UUID().uuidString, taskId: task.id, state: "started", requestedAt: Date(), kind: "reply", message: "Earlier one?"), task: task, message: "Earlier one?", store: store, base: "facienda-mcp")
     #expect(prompt.contains("answer in this chat, in full") && reply.contains("Answer in this chat, in full") && !(prompt + reply).contains("save_result"))
+    #expect(prompt.contains("Skip progress updates unless requested") && reply.contains("Skip progress updates unless requested"))
     try store.link(ThreadLink(taskId: task.id, codexThreadId: "chat", role: "work", linkedBy: "user"))
     let event = try JSONDecoder().decode(HookEvent.self, from: Data(#"{"session_id":"chat","hook_event_name":"UserPromptSubmit"}"#.utf8))
     let context = try event.apply(to: store)?["hookSpecificOutput"]["additionalContext"].string ?? ""

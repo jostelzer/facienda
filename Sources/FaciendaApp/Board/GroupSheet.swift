@@ -234,7 +234,6 @@ private struct GroupSheetContent: View {
     var ready: () -> Void
     @FocusState private var focused: Bool
     @FocusState private var naming: Bool
-    @State private var selection: TextSelection?
     @State private var dropping = false
     private var model: AppModel { omnibar.model }
     private var isNew: Bool { group == AppModel.newGroupSheet }
@@ -249,14 +248,6 @@ private struct GroupSheetContent: View {
         }
         // Esc works wherever focus is in the sheet, not only in the field.
         .onExitCommand { model.releaseSpotlight() }
-        // Focus once the field is in the window; asked any sooner, AppKit hands it to the top bar.
-        // A draft kept from last time comes back with the caret after it, not selected, so the next key adds to it.
-        // A new group starts with its name.
-        .task {
-            try? await Task.sleep(for: .milliseconds(30)); if isNew { naming = true } else { focused = true }
-            try? await Task.sleep(for: .milliseconds(30)); selection = TextSelection(insertionPoint: omnibar.sheetText.endIndex)
-            ready()
-        }
         // While the sheet is up, ⌘D dictates into it rather than the bar beneath.
         .onAppear { model.composersOnScreen += 1 }
         .onDisappear { model.composersOnScreen -= 1 }
@@ -289,22 +280,8 @@ private struct GroupSheetContent: View {
 
     private var side: some View {
         VStack(alignment: .leading, spacing: 0) {
-            GeometryReader { proxy in
-                TextField(placeholder, text: $omnibar.sheetText, selection: $selection, axis: .vertical)
-                    .textFieldStyle(.plain).font(.system(size: 15))
-                    // Fills the side, then scrolls.
-                    .lineLimit(max(3, Int(proxy.size.height / 19)))
-                    .focused($focused)
-                    .onKeyPress(keys: [.return, .escape], phases: .down) { press in
-                        if press.key == .return, press.modifiers.contains(.shift), !omnibar.dictation.isActive { omnibar.breakLine(at: &selection); return .handled }
-                        return omnibar.handle(press)
-                    }
-                    .onSubmit { omnibar.submit() }
-                    // Typing while dictating keeps what is there and stops listening, as in the bar.
-                    .onChange(of: omnibar.sheetText) { _, text in omnibar.edited(text) }
-                    .frame(width: proxy.size.width, alignment: .topLeading)
-                    .overlay { VoiceShapes(dictation: omnibar.dictation, text: omnibar.sheetText.isEmpty ? placeholder : omnibar.sheetText) }
-                    .accessibilityLabel(isNew ? "First task of the new group" : "What should happen in " + name)
+            GroupSheetEditor(omnibar: omnibar, name: name, isNew: isNew, focused: $focused, ready: ready) {
+                if isNew { naming = true } else { focused = true }
             }
             .takesAttachments(omnibar, focus: $focused, dropping: $dropping)
             // The empty space below the text belongs to the field too: it shows the text cursor, and a click there puts the caret back in it.
@@ -373,6 +350,47 @@ private struct GroupSheetContent: View {
         .padding(.leading, 22).padding(.trailing, 16).padding(.vertical, 4)
         // The same blue dot as on the board, in the gutter.
         .overlay(alignment: .leading) { if unread { UnreadDot(size: 6).padding(.leading, 9) } }
+    }
+}
+
+/// The draft and its caret update without redrawing the group's list and controls.
+private struct GroupSheetEditor: View {
+    @Bindable var omnibar: OmnibarModel
+    let name: String
+    let isNew: Bool
+    let focused: FocusState<Bool>.Binding
+    let ready: () -> Void
+    let takeFocus: () -> Void
+    @State private var selection: TextSelection?
+
+    var body: some View {
+        GeometryReader { proxy in
+            let prompt = placeholder
+            TextField(prompt, text: $omnibar.sheetText, selection: $selection, axis: .vertical)
+                .textFieldStyle(.plain).font(.system(size: 15))
+                .lineLimit(max(3, Int(proxy.size.height / 19)))
+                .focused(focused)
+                .onKeyPress(keys: [.return, .escape], phases: .down) { press in
+                    if press.key == .return, press.modifiers.contains(.shift), !omnibar.dictation.isActive { omnibar.breakLine(at: &selection); return .handled }
+                    return omnibar.handle(press)
+                }
+                .onSubmit { omnibar.submit() }
+                // Typing while dictating keeps what is there and stops listening, as in the bar.
+                .onChange(of: omnibar.sheetText) { _, text in omnibar.edited(text) }
+                .frame(width: proxy.size.width, alignment: .topLeading)
+                .overlay { VoiceShapes(dictation: omnibar.dictation, text: omnibar.sheetText.isEmpty ? prompt : omnibar.sheetText) }
+                .accessibilityLabel(isNew ? "First task of the new group" : "What should happen in " + name)
+        }
+        .task {
+            // Wait for the window to take focus, then put the caret at the end of a restored draft.
+            do {
+                try await Task.sleep(for: .milliseconds(30))
+                takeFocus()
+                try await Task.sleep(for: .milliseconds(30))
+            } catch { return }
+            selection = TextSelection(insertionPoint: omnibar.sheetText.endIndex)
+            ready()
+        }
     }
 
     private var placeholder: String {

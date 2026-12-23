@@ -1,5 +1,7 @@
 import AppKit
+import notify
 import Observation
+import SwiftUI
 import FaciendaCore
 import FaciendaBridge
 
@@ -72,6 +74,15 @@ enum WorkspaceSheet: Identifiable {
     @ObservationIgnored private var coverFailures: Set<String> = []
     @ObservationIgnored private(set) var library: FaciendaStore?
     @ObservationIgnored private var models: [String: AppModel] = [:]
+    @ObservationIgnored private var boardUpdatesToken: Int32?
+    @ObservationIgnored private var switchRevision = 0
+    /// The first read of a Board still on its way. Another click on the same workspace waits for it instead of starting over.
+    @ObservationIgnored private var firstRead: (workspaceID: String, url: URL, task: Task<BoardSnapshot, any Error>)?
+    /// Reads a Board that has not been opened yet. Tests pass a slower one.
+    @ObservationIgnored var readBoard: @Sendable (FaciendaStore, String?) async throws -> BoardSnapshot = {
+        try BoardSnapshot(store: $0, selection: $1, restoringSelection: true)
+    }
+    @ObservationIgnored private var reloadRevision = 0
     /// Group covers from any workspace, for the bar and History, kept until their file changes.
     @ObservationIgnored private var groupCovers: [String: (stamp: Date?, image: NSImage?)] = [:]
     @ObservationIgnored private let defaults: UserDefaults
@@ -104,6 +115,20 @@ enum WorkspaceSheet: Identifiable {
         goals.workspaces = self
     }
 
+    deinit {
+        if let boardUpdatesToken { notify_cancel(boardUpdatesToken) }
+    }
+
+    /// Helpers write to one library. Its change notices wake only the Board the user is looking at.
+    func startBoardUpdates() {
+        guard !demo, boardUpdatesToken == nil else { return }
+        var token: Int32 = 0
+        let status = notify_register_dispatch(FaciendaStore.changeNotification, &token, .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.model?.refreshSoon() }
+        }
+        if status == NOTIFY_STATUS_OK { boardUpdatesToken = token }
+    }
+
     /// Opens the library. A missing one is reported; it is never replaced by an empty one.
     func openLibrary() throws {
         let store = try LibraryHome.open(at: libraryURL)
@@ -123,7 +148,7 @@ enum WorkspaceSheet: Identifiable {
     }
     var name: String { current?.name ?? "My workspace" }
 
-    func install(_ model: AppModel) {
+    func install(_ model: AppModel, reloadLibrary: Bool = true) {
         models[model.workspaceID] = model
         self.model = model
         library = model.store.library
@@ -132,21 +157,57 @@ enum WorkspaceSheet: Identifiable {
             model.coverPainter = CodexCoverPainter()
             coverPainter = CodexCoverPainter(subject: .workspace)
         }
-        reload()
+        if reloadLibrary { reload() }
         guard !demo else { return }
         if let current { visited(current); defaults.set(current.id, forKey: "currentWorkspace") }
     }
 
-    func reload() {
-        guard let library else { return }
-        do {
+    private struct SidebarSnapshot: Sendable {
+        let workspaces: [Workspace]
+        let archived: [Workspace]
+        let fresh: [String: Int]
+        let running: [String: Int]
+        let reads: [MemoryRead]
+
+        init(_ library: FaciendaStore) throws {
             workspaces = try library.workspaces()
             archived = try library.archivedWorkspaces()
             fresh = try library.newCounts()
             running = try library.runningCounts()
             reads = try library.memoryReads()
-        } catch { self.error = error.localizedDescription }
-        settleSlots(); loadCovers(); paintMissingCovers()
+        }
+    }
+
+    func reload() {
+        reloadRevision += 1
+        guard let library else { return }
+        do { apply(try SidebarSnapshot(library)) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    /// Counting tasks across the library can take several frames. A user edit takes precedence over an older poll.
+    func pollSidebar() async {
+        guard let library else { return }
+        reloadRevision += 1
+        let revision = reloadRevision
+        let snapshot = await Task.detached(priority: .utility) { try SidebarSnapshot(library) }.result
+        guard !Task.isCancelled, revision == reloadRevision, self.library?.url == library.url else { return }
+        do { apply(try snapshot.get()) }
+        // Another process holding the library for a moment is not worth an alert: the next poll is five seconds away.
+        catch { if !FaciendaStore.isBusy(error) { self.error = error.localizedDescription } }
+    }
+
+    private func apply(_ snapshot: SidebarSnapshot) {
+        if workspaces != snapshot.workspaces {
+            workspaces = snapshot.workspaces
+            settleSlots()
+        }
+        archived = snapshot.archived
+        fresh = snapshot.fresh
+        running = snapshot.running
+        reads = snapshot.reads
+        loadCovers()
+        paintMissingCovers()
     }
 
     /// Tasks that came back finished since the user last opened them.
@@ -180,12 +241,14 @@ enum WorkspaceSheet: Identifiable {
 
     func setRead(_ reader: Workspace, _ source: Workspace, understanding: Bool) {
         guard !demo, let library, reader.id != source.id else { return }
+        reloadRevision += 1
         do { try library.setMemoryRead(reader: reader.memorySpaceId, source: source.memorySpaceId, understanding: understanding); reads = try library.memoryReads() }
         catch { self.error = error.localizedDescription }
     }
 
     func stopReading(_ reader: Workspace, _ source: Workspace) {
         guard !demo, let library else { return }
+        reloadRevision += 1
         do { try library.removeMemoryRead(reader: reader.memorySpaceId, source: source.memorySpaceId); reads = try library.memoryReads() }
         catch { self.error = error.localizedDescription }
     }
@@ -267,17 +330,73 @@ enum WorkspaceSheet: Identifiable {
         defaults.set(slots, forKey: "workspaceSlots")
     }
 
+    /// Actions that immediately use the destination's tasks need a fresh Board before they continue.
     @discardableResult func open(_ workspace: Workspace) -> Bool {
+        cancelSwitch()
         guard !demo, let library else { return false }
         do {
-            // A new model has just read everything; only a kept one needs to catch up.
-            let next: AppModel
-            if let kept = models[workspace.id] { next = kept; next.refresh() }
-            else { next = try AppModel(store: library.scoped(to: workspace.id), codex: codex) }
-            install(next)
+            if let kept = models[workspace.id] {
+                kept.refresh()
+                install(kept)
+            } else {
+                install(try AppModel(store: library.scoped(to: workspace.id), codex: codex))
+            }
             error = nil
             return true
         } catch { self.error = error.localizedDescription; return false }
+    }
+
+    /// An unopened Board is read before its transition. A kept one can appear immediately and catch up afterwards.
+    @discardableResult func switchTo(_ workspace: Workspace, animation: Animation? = nil) async -> Bool {
+        guard !Task.isCancelled, !demo, let library,
+              workspaces.contains(where: { $0.id == workspace.id }) else { return false }
+        cancelSwitch()
+        let revision = switchRevision
+        let scoped = library.scoped(to: workspace.id)
+        do {
+            let board: BoardSnapshot?
+            if models[workspace.id] == nil {
+                board = try await firstBoard(of: scoped, workspaceID: workspace.id).value
+            } else {
+                board = nil
+            }
+            guard !Task.isCancelled, revision == switchRevision, self.library?.url == library.url,
+                  workspaces.contains(where: { $0.id == workspace.id }), board?.workspace.removedAt == nil else { return false }
+
+            // An action may have created the model while its Board was being read. Keep its drafts and selection.
+            let kept = models[workspace.id]
+            let next = try kept ?? AppModel(store: scoped, codex: codex, initialBoard: board)
+            withAnimation(animation) { install(next, reloadLibrary: false) }
+            // Library notices received during the first read went to the previously visible Board.
+            next.refreshSoon()
+            error = nil
+            return true
+        } catch {
+            if !Task.isCancelled, revision == switchRevision { self.error = error.localizedDescription }
+            return false
+        }
+    }
+
+    private func firstBoard(of scoped: FaciendaStore, workspaceID: String) -> Task<BoardSnapshot, any Error> {
+        if let firstRead, firstRead.workspaceID == workspaceID, firstRead.url == scoped.url { return firstRead.task }
+        let selection = AppModel.openedTask(for: AppModel.boardStorageKey(for: scoped))
+        let task = Task.detached(priority: .userInitiated) { [readBoard] in try await readBoard(scoped, selection) }
+        firstRead = (workspaceID, scoped.url, task)
+        Task {
+            _ = await task.result
+            if firstRead?.task == task { firstRead = nil }
+        }
+        return task
+    }
+
+    func cancelSwitch() { switchRevision += 1 }
+
+    /// Brings the workspace a task or line lives in forward. One already on screen stays, and a switch still waiting
+    /// for its Board is dropped, so it can't take the user away from what they just opened.
+    @discardableResult func bringForward(_ workspaceID: String?) -> Bool {
+        cancelSwitch()
+        guard let home = workspaces.first(where: { $0.id == workspaceID }), home.id != current?.id else { return true }
+        return open(home)
     }
 
     /// A group's cover from any workspace, or nil when it has none painted.

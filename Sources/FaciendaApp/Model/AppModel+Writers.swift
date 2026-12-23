@@ -79,7 +79,10 @@ extension AppModel {
     func findEarlierTask(_ text: String) async -> TaskFinder.Answer? {
         guard !demo, serviceModelReady else { return nil }
         // The task asked for may live in any workspace.
-        let matching = ((try? store.library.lookUpTasks(text, limit: 12)) ?? []).map(\.task)
+        let store = store
+        let matching = await Task.detached(priority: .userInitiated) {
+            ((try? store.library.lookUpTasks(text, limit: 12)) ?? []).map(\.task)
+        }.value
         let recent = tasks.filter { $0.state != .dropped }.sorted { $0.updatedAt > $1.updatedAt }.prefix(40)
         var seen = Set<String>()
         let candidates = (matching + recent).filter { seen.insert($0.id).inserted }
@@ -107,27 +110,38 @@ extension AppModel {
     /// New work is also given its place: the workspace and group across the library it belongs in, learning from where
     /// the person put earlier work. Nil when there is nothing to read against, the model cannot be asked, or its reply
     /// cannot be used: Return then starts the text as a task here, as it always did.
-    func readBar(_ text: String) async -> BarReader.Reading? {
-        let candidates = barCandidates(for: text)
+    func readBar(_ text: String) async -> (reading: BarReader.Reading?, home: BarPlace?) {
+        guard demo || serviceModelReady else { return (nil, nil) }
+        let store = store, demo = demo
+        // These queries read task and chat matches, plus examples from every workspace and group.
+        let (matching, places, moved) = await Task.detached(priority: .userInitiated) {
+            let matching = ((try? store.lookUpTasks(text, limit: 8)) ?? []).map(\.task)
+            let places = (try? store.library.barPlaces(matching: text)) ?? []
+            let moved = demo ? [] : (try? store.routeCorrections()) ?? []
+            return (matching, places, moved)
+        }.value
+        let candidates = barCandidates(matching: matching)
         let words = Set(TaskLookup.terms(text))
         let notes = Array(memories.filter { fact in
             fact.supersededBy == nil && !words.isDisjoint(with: TaskLookup.terms(fact.text))
         }.prefix(8))
-        let places = barPlaces(matching: text)
-        guard !candidates.isEmpty || !notes.isEmpty || places.count > 1 else { return nil }
-        if demo { return DemoReader.read(text, candidates: candidates, notes: notes, places: places, here: workspaceID).map { Self.keepNamed($0, text, places) } }
-        guard serviceModelReady else { return nil }
+        guard !candidates.isEmpty || !notes.isEmpty || places.count > 1 else { return (nil, nil) }
+        let home = places.first { $0.workspaceID == workspaceID && $0.groupID == nil }
+        if demo {
+            let read = DemoReader.read(text, candidates: candidates, notes: notes, places: places, here: workspaceID)
+            return (read.map { Self.keepNamed($0, text, places) }, home)
+        }
         let luna = Self.readerLuna, executable = executable
         await Self.readerWarming?.value
         do {
             try await luna.warm(executable: executable)
             let thread = try await luna.open(.reader)
             defer { Task { await luna.close(thread) } }
-            let moved = (try? store.routeCorrections()) ?? []
             let prompt = BarReader.prompt(text: text, candidates: candidates, notes: notes, places: places, here: workspaceID, moved: moved)
             let reply = try await luna.ask(thread, text: prompt, schema: BarReader.schema, effort: BarReader.reasoningEffort, timeout: .seconds(20))
-            return BarReader.read(reply, candidates: candidates, notes: notes, places: places, here: workspaceID).map { Self.keepNamed($0, text, places) }
-        } catch { return nil }
+            let read = BarReader.read(reply, candidates: candidates, notes: notes, places: places, here: workspaceID)
+            return (read.map { Self.keepNamed($0, text, places) }, home)
+        } catch { return (nil, nil) }
     }
 
     /// A workspace named in the text decides where new work goes, whatever the reader made of the rest: a place it chose
@@ -140,9 +154,6 @@ extension AppModel {
         return kept
     }
 
-    /// Every place new work could go, across the library. One place means there is nothing to choose.
-    func barPlaces(matching text: String = "") -> [BarPlace] { (try? store.library.barPlaces(matching: text)) ?? [] }
-
     /// Keeps where the person put a task made in the bar, so the reader puts similar work there next time.
     func learnPlace(of taskID: String, workspaceID: String, groupID: String?) {
         guard let text = try? store.barText(forTask: taskID) else { return }
@@ -152,8 +163,7 @@ extension AppModel {
     /// The tasks a line in the bar could be about, at most 24: matching its words first, then those that asked something,
     /// then parked ones, then the most recent. Each with its group, how the board describes it, its open question and the
     /// start of its latest result.
-    func barCandidates(for text: String) -> [BarReader.Candidate] {
-        let matching = ((try? store.lookUpTasks(text, limit: 8)) ?? []).map(\.task)
+    private func barCandidates(matching: [FaciendaTask]) -> [BarReader.Candidate] {
         let open = tasks.filter { $0.state.isOpen }
         let asking = open.filter { pendingQuestion(for: $0) != nil }
         let parked = open.filter { $0.state == .waiting || $0.state == .scheduled }
@@ -222,7 +232,7 @@ extension AppModel {
         let names = Dictionary(tasks.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
         let store = store, executable = executable, luna = Self.headlineLuna
         headlineTask = Task { [weak self] in
-            defer { self?.headlineTask = nil; self?.refresh() }
+            defer { self?.headlineTask = nil; self?.refreshSoon() }
             // The agent's own handover first: it needs no model, and where there is one the model is not asked at all.
             var unsaid: [String] = []
             for job in recapsDue {

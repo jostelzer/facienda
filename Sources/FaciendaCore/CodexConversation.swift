@@ -92,8 +92,9 @@ extension CodexConversationTurn {
             let messageId = "\(id):\(item["id"].string ?? String(index))"
             if item["type"].string == "agentMessage", let text = item["text"].string,
                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // The latest text can lack a phase while Claude works or another Codex app owns the turn.
                 return CodexConversationMessage(id: messageId, role: .codex, text: Self.withoutHeartbeat(text),
-                    isCommentary: item["phase"].string == "commentary")
+                    isCommentary: status == "inProgress" || status == "interrupted" || item["phase"].string == "commentary")
             }
             let delegated = item.delegatedInput
             guard item["type"].string == "userMessage" || delegated != nil else { return nil }

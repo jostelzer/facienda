@@ -6,7 +6,7 @@ extension AppDelegate {
     /// `--snapshot PATH`: draws one screen with the demo library into a PNG and quits, without a window on screen.
     /// Further flags pick the screen, such as `--plan`, `--settings` or `--task-choices`, `--dark` the palette, and
     /// `--usage` adds sample plan limits to the sidebar.
-    func snapshot(path: String) {
+    func snapshot(path: String) async {
         do {
             // `--library-folder DIR`: a throwaway copy of that library, seen from `--workspace NAME`. The copy keeps every
             // change the snapshot makes away from the library itself.
@@ -226,7 +226,8 @@ extension AppDelegate {
                 model.select(task.id)
             }
             if CommandLine.arguments.contains("--model-chooser") {
-                model.composerModel = CommandLine.arguments.contains("--codex") ? TaskModelChoice(model: "gpt-6.2-sol", effort: "xhigh", fast: true) : .claudeStandard
+                model.composerModel = CommandLine.arguments.contains("--codex") ? TaskModelChoice(model: "gpt-6.2-sol", effort: "xhigh", fast: true,
+                    ultrafast: CommandLine.arguments.contains("--ultrafast")) : .claudeStandard
                 content = AnyView(ModelChoicePanel(model: model).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).background(Palette.paper))
             }
             // `--chat-model`: the model chooser of the selected task, whose Codex chat runs on GPT-6.2 Sol.
@@ -267,6 +268,7 @@ extension AppDelegate {
                         try model.store.library.saveCover(goalId: first.id, image: Data(contentsOf: URL(fileURLWithPath: file)), style: "snapshot")
                     }
                     goals.open()
+                    await goals.guessTask?.value
                     // Said either way, so a picture never depends on how Today was left.
                     goals.setToday(CommandLine.arguments.contains("--today"), reduceMotion: true)
                     goals.setShowReached(CommandLine.arguments.contains("--reached"), reduceMotion: true)

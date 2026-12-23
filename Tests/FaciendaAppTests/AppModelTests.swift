@@ -1158,6 +1158,27 @@ private struct FakePainter: CoverPainting {
     #expect(third.selection == nil && AppModel.openedTask(for: third.storageKey) == nil)
 }
 
+@MainActor @Test func aFinishedTurnDoesNotAnnounceAnAnswerWhileItsTaskStillRuns() throws {
+    let store = try FaciendaStore(url: FileManager.default.temporaryDirectory.appending(path: "working-row-\(UUID().uuidString)/tasks.sqlite"))
+    let task = try store.create(FaciendaTask(title: "Build the app", state: .running))
+    try store.link(ThreadLink(taskId: task.id, codexThreadId: "build", provider: .claude))
+    try store.observe(threadId: "build", status: "active", source: .app, verified: true)
+    let chat = CodexConversation(threadId: "build", title: "", turns: [
+        CodexConversationTurn(id: "turn", status: "completed", startedAt: Date(), completedAt: Date().addingTimeInterval(1), error: .null, items: [
+            .object(["type": .string("userMessage"), "content": .array([.object(["type": .string("text"), "text": .string("Build the app")])])]),
+            .object(["type": .string("agentMessage"), "text": .string("The build passed.")])
+        ])
+    ])
+    try store.saveConversation(taskId: task.id, conversation: chat)
+    let model = try AppModel(store: store)
+    #expect(model.rowExchange(for: task) == RowExchange(said: "Build the app", answer: nil, working: "Claude is working"))
+    #expect(model.subtitle(for: task) == nil && !model.isUnread(task))
+    try store.observe(threadId: "build", status: "idle", source: .app, verified: true)
+    model.refresh()
+    let back = try store.task(task.id)
+    #expect(model.isUnread(back) && model.rowExchange(for: back)?.answer == "The build passed.")
+}
+
 @MainActor @Test func everyRowShowsTheUsersLastWordsAndTheAgentsLastAnswer() throws {
     let store = try FaciendaStore(url: FileManager.default.temporaryDirectory.appending(path: "row-exchange-\(UUID().uuidString)/tasks.sqlite"))
     // A new task at work, its chat not read yet: the request, and the agent at work under it.

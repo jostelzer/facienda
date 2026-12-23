@@ -53,6 +53,26 @@ private func library(_ name: String) throws -> FaciendaStore {
     #expect(try store.handovers().isEmpty)
 }
 
+@Test(arguments: [AgentProvider.codex, .claude])
+func reportsDuringTrackedWorkWaitForTheEndOfTheTurn(provider: AgentProvider) throws {
+    let store = try library("active")
+    let task = try store.create(FaciendaTask(title: "Compare fares", state: .running))
+    try store.link(ThreadLink(taskId: task.id, codexThreadId: "chat", provider: provider))
+    let source: EventSource = provider == .codex ? .hook : .app
+    try store.observe(threadId: "chat", status: "active", source: source, verified: true)
+    let tools = ToolService(store: store), handle = try store.taskHandle(task.id)
+    _ = try tools.call("task_update", arguments: .object(["taskId": .string(handle), "proposedState": .string("needsMe"), "wants": .string("Choose a fare")]))
+    #expect(try store.task(task.id).state == .running)
+    #expect(try store.handover(taskId: task.id)?.line == "Choose a fare")
+    try store.saveResult(taskId: task.id, text: "Two fares available.")
+    #expect(try store.task(task.id).state == .running)
+    #expect(try store.readMarks()[task.id]?.finishedAt == nil)
+    try store.observe(threadId: "chat", status: "idle", source: source, verified: true)
+    let back = try store.task(task.id)
+    #expect(back.state == .needsMe && back.nextAction == "Choose a fare")
+    #expect(try store.readMarks()[task.id]?.isNew == true)
+}
+
 @Test func theAgentsNextStepStandsWhenItWroteOneThisTurn() throws {
     for wrote in [false, true] {
         let store = try library("turn")

@@ -11,28 +11,12 @@ struct TaskComposer: View {
     @State private var mic = Dictation()
 
     private var canStart: Bool {
-        !model.composerRequest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.demo && !model.dispatching && !model.capturing && !submitting
+        model.composerHasWords && !model.demo && !model.dispatching && !model.capturing && !submitting
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            ZStack(alignment: .topLeading) {
-                if model.composerRequest.isEmpty {
-                    Text("Write your request here…")
-                        .foregroundStyle(Palette.muted).padding(.horizontal, 5)
-                        .allowsHitTesting(false)
-                }
-                TextEditor(text: $model.composerRequest)
-                    .scrollContentBackground(.hidden)
-                    .focused($focused)
-                    .onKeyPress(.return, phases: .down) { key in
-                        guard key.modifiers.isEmpty || key.modifiers == .command else { return .ignored }
-                        mic.finishing(start)
-                        return .handled
-                    }
-                    .accessibilityLabel("Task request")
-                    .accessibilityIdentifier("taskRequest")
-            }.font(.system(size: 17)).frame(minHeight: 200, idealHeight: 240, maxHeight: 300)
+            TaskRequestField(model: model, focused: $focused) { mic.finishing(start) }
             if !model.composerAttachments.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 8) {
@@ -116,5 +100,31 @@ struct TaskComposer: View {
                 model.composerAttachments = []
             }
         }
+    }
+}
+
+private struct TaskRequestField: View {
+    @Bindable var model: AppModel
+    let focused: FocusState<Bool>.Binding
+    let submit: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if model.composerRequest.isEmpty {
+                Text("Write your request here…")
+                    .foregroundStyle(Palette.muted).padding(.horizontal, 5)
+                    .allowsHitTesting(false)
+            }
+            TextEditor(text: $model.composerRequest)
+                .scrollContentBackground(.hidden)
+                .focused(focused)
+                .onKeyPress(.return, phases: .down) { key in
+                    guard key.modifiers.isEmpty || key.modifiers == .command else { return .ignored }
+                    submit()
+                    return .handled
+                }
+                .accessibilityLabel("Task request")
+                .accessibilityIdentifier("taskRequest")
+        }.font(.system(size: 17)).frame(minHeight: 200, idealHeight: 240, maxHeight: 300)
     }
 }

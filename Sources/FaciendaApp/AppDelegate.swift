@@ -10,11 +10,17 @@ import FaciendaCore
     private var eventHandler: EventHandlerRef?
     func applicationDidFinishLaunching(_ notification: Notification) {
         TextualFirstClick.install()
+        #if DEBUG
+        if CommandLine.arguments.contains(AntigravityLabModel.argument) { return }
+        #endif
         if let index = CommandLine.arguments.firstIndex(of: "--snapshot"), CommandLine.arguments.indices.contains(index + 1) {
             let path = CommandLine.arguments[index + 1]
             NSApp.setActivationPolicy(.accessory)
             // Render a native view into an offscreen bitmap without moving any app to the front.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.snapshot(path: path) }
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                await self?.snapshot(path: path)
+            }
             return
         }
         ApplicationsMove.offerIfNeeded()

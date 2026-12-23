@@ -117,7 +117,7 @@ struct WorkspaceWindow: View {
         .frame(minWidth: 680, minHeight: 520)
         .animation(Motion.fade, value: workspaces.feed.isOpen)
         .animation(reduceMotion ? Motion.fade : Motion.travel, value: workspaces.goals.isOpen)
-        .onAppear { workspaces.feed.start(); workspaces.goals.start() }
+        .onAppear { workspaces.startBoardUpdates(); workspaces.feed.start(); workspaces.goals.start() }
     }
 
     /// Where a miniature board's frame is measured, so the real board can grow out of it.
@@ -230,8 +230,7 @@ private struct ResizableIsland: View {
         if current == nil, let preset, preset.model === model { current = preset; return preset }
         let next = OmnibarModel(model: model, workspaces: workspaces)
         if let current {
-            next.query = current.query
-            next.attachments = current.attachments
+            next.carryOn(from: current)
             // The board left behind no longer answers to the bar.
             current.model.readingTarget = nil
         }

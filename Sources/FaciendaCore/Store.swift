@@ -77,14 +77,15 @@ public final class FaciendaStore: Sendable {
 
     func write<T>(_ body: (Database) throws -> T) throws -> T {
         let recorder = UndoRecorder.current
-        let result = try db.write { db in
-            guard let recorder else { return try body(db) }
-            try UndoLog.start(db)
+        let (result, changed) = try db.write { db in
+            if recorder != nil { try UndoLog.start(db) }
+            let before = db.totalChangesCount
             let result = try body(db)
-            recorder.append(try UndoLog.stop(db))
-            return result
+            let changed = db.totalChangesCount != before
+            if let recorder { recorder.append(try UndoLog.stop(db)) }
+            return (result, changed)
         }
-        Self.postChange()
+        if changed { Self.postChange() }
         return result
     }
 
@@ -159,6 +160,10 @@ public final class FaciendaStore: Sendable {
         if source == .user && task.displayTitle != old.displayTitle { task.displayTitleSource = "user" }
         guard task.id == old.id, !task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoreError.invalid("Invalid task update.") }
         if source != .user && (!task.state.isOpen || task.automationScope != old.automationScope || task.completedBy != old.completedBy || !old.state.isOpen) { throw StoreError.userOnly }
+        // Keep the handover, but let the turn ending bring the task back just once.
+        if source == .mcp, old.state == .running, task.state == .needsMe, try Self.trackedTurnRuns(db, taskId: id) {
+            task.state = .running
+        }
         if source != .user && task.state == .running && old.state != .running {
             guard try unmetBlockers(db, taskId: id, now: Date()).isEmpty else { throw StoreError.invalid("Resolve the task's prerequisites before starting work.") }
             guard try TaskReadiness.fetchOne(db, key: id)?.notBefore.map({ $0 <= Date() }) ?? true else { throw StoreError.invalid("The scheduled start date has not arrived.") }
@@ -241,6 +246,17 @@ public final class FaciendaStore: Sendable {
     public func observe(threadId: String, status: String, source: EventSource, verified: Bool, title: String? = nil, preview: String? = nil, at: Date = Date()) throws {
         try write { db in try observe(db, threadId: threadId, status: status, source: source, verified: verified, title: title, preview: preview, at: at) }
     }
+    /// A thread-list poll is one update. An empty or unrelated page need not wake the Board.
+    public func observePolledThreads(_ threads: [(id: String, status: String, title: String?, preview: String?)], at: Date = Date()) throws {
+        guard !threads.isEmpty else { return }
+        try write { db in
+            for thread in threads {
+                try observe(db, threadId: thread.id, status: thread.status, source: .app, verified: false,
+                            title: thread.title, preview: thread.preview, at: at)
+            }
+        }
+    }
+
     func observe(_ db: Database, threadId: String, status: String, source: EventSource, verified: Bool, title: String? = nil, preview: String? = nil, at: Date = Date()) throws {
         guard var link = try ThreadLink.fetchOne(db, sql: "SELECT * FROM threadLinks WHERE codexThreadId = ?", arguments: [threadId]) else { return }
         // A poll cannot demote fresh lifecycle evidence from the owning server or a hook.
@@ -308,11 +324,11 @@ public final class FaciendaStore: Sendable {
     static func turnRuns(_ links: [ThreadLink], now: Date = Date()) -> Bool {
         links.contains { $0.statusVerified && ($0.lastKnownStatus == "active" || $0.lastKnownStatus == "waitingOnApproval" && now.timeIntervalSince($0.lastActivityAt ?? .distantPast) < approvalGrace) }
     }
-    /// A Claude agent asking or reporting mid-turn leaves its task running; the task comes back once the turn stops.
-    /// Claude transcripts are read throughout, so that end is seen. A Codex chat without hooks may never report it,
-    /// so there the question or result brings the task back at once.
-    static func claudeTurnRuns(_ db: Database, taskId: String) throws -> Bool {
-        turnRuns(try ThreadLink.fetchAll(db, sql: "SELECT * FROM threadLinks WHERE taskId = ? AND provider = 'claude'", arguments: [taskId]))
+    /// Claude transcripts and Codex lifecycle events tell us when a turn ends. With only a delivery receipt
+    /// from Codex we may never hear about the end, so the agent's own report still brings the task back.
+    static func trackedTurnRuns(_ db: Database, taskId: String) throws -> Bool {
+        let links = try ThreadLink.fetchAll(db, sql: "SELECT * FROM threadLinks WHERE taskId = ?", arguments: [taskId])
+        return turnRuns(links.filter { $0.provider == .claude || $0.statusSource == .hook || $0.statusSource == .appServer })
     }
 
     static func hasPendingDecision(_ db: Database, taskId: String) throws -> Bool {
@@ -339,7 +355,7 @@ public final class FaciendaStore: Sendable {
                 return existing
             }
             try decision.insert(db)
-            if try task.state != .running || !Self.claudeTurnRuns(db, taskId: task.id) { task.state = .needsMe }
+            if try task.state != .running || !Self.trackedTurnRuns(db, taskId: task.id) { task.state = .needsMe }
             task.nextAction = decision.question; task.returnAt = Date(); task.revision += 1; task.updatedAt = Date()
             try task.update(db)
             try TaskEvent(taskId: task.id, source: source, kind: "decision.requested", payload: decision.question).insert(db)

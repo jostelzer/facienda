@@ -358,3 +358,49 @@ private func store() throws -> FaciendaStore {
     try db.deleteTodayLine(post.id)
     #expect(try db.todayLines().isEmpty)
 }
+
+@Test func aLineWithNoGoalHoldsTasksAndTakesThemUnderItsSubgoal() throws {
+    let db = try store()
+    let goal = try db.addGoal("Open the studio to visitors")
+    let room = try db.addGoal("Finish the sound room", parentId: goal.id)
+    let signs = try db.addGoal("Signs to the door", parentId: goal.id)
+
+    // Written on the list under a subgoal, a line is a minigoal picked at once.
+    let panels = try db.addGoalLine("Hang the acoustic panels", to: room.id, picked: true)
+    #expect(try db.goalLine(panels.id)?.pickedAt != nil)
+
+    // A line with no goal holds board work, each task in one place only.
+    let drill = try db.addTodayLine("Return the borrowed drill")
+    let call = try db.create(FaciendaTask(title: "Ask when the hire shop closes", state: .running))
+    let glue = try db.create(FaciendaTask(title: "Which glue holds the panels?", state: .needsMe))
+    try db.serve(taskId: glue.id, lineId: panels.id)
+    try db.serve(taskId: call.id, todayLineId: drill.id)
+    try db.serve(taskId: glue.id, todayLineId: drill.id)
+    #expect(try db.todayWork().map(\.task.id) == [call.id, glue.id])
+    #expect(try db.servedLine(taskId: glue.id) == nil)
+    #expect(try db.servedTodayLine(taskId: call.id) == drill.id)
+    try db.serve(taskId: glue.id, lineId: panels.id)
+    #expect(try db.todayWork().map(\.task.id) == [call.id])
+
+    // Given its subgoal it becomes a minigoal there, still on the list, ticked as it was, with its task under it.
+    try db.setTodayLineTicked(drill.id, true)
+    let placed = try db.placeTodayLine(drill.id, in: signs.id)
+    #expect(try db.todayLines().isEmpty)
+    #expect(try db.todayWork().isEmpty)
+    #expect(placed.subgoalId == signs.id && placed.pickedAt != nil && placed.tickedAt != nil && placed.text == "Return the borrowed drill")
+    #expect(try db.servedLine(taskId: call.id) == placed.id)
+    #expect(throws: StoreError.self) { try db.placeTodayLine(drill.id, in: signs.id) }
+
+    // The morning after its only task was finished, a line with no goal is gone, as a ticked one is.
+    let morning = Calendar.current.startOfDay(for: Date()), yesterday = morning.addingTimeInterval(-6 * 3600)
+    let parcel = try db.addTodayLine("Post the parcel", now: yesterday), milk = try db.addTodayLine("Buy oat milk", now: yesterday)
+    let label = try db.create(FaciendaTask(title: "Print the parcel label", state: .done))
+    try db.serve(taskId: label.id, todayLineId: parcel.id, now: yesterday)
+    try db.db.write { try $0.execute(sql: "UPDATE tasks SET updatedAt = ? WHERE id = ?", arguments: [yesterday, label.id]) }
+    try db.clearToday(before: morning)
+    #expect(try db.todayLines().map(\.id) == [milk.id])
+    // Letting a task go leaves the line.
+    try db.serve(taskId: call.id, todayLineId: milk.id)
+    try db.unserveToday(taskId: call.id)
+    #expect(try db.todayWork().isEmpty && db.todayLines().count == 1)
+}

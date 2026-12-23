@@ -59,18 +59,61 @@ private func claudeTask(_ store: FaciendaStore, title: String = "Draft the venue
     #expect(TaskModelChoice.current(["claude-fable-5-1": fable51, "claude-fable-5-2": own]) == ["claude-fable-5-2": own])
 }
 
-@Test func codexSolAndAstraMoveToSixPointTwo() {
-    #expect(TaskModelChoice.models(for: .codex).map(\.id) == ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna"])
+@Test func theBoltStepsThroughFastAndUltrafastWhereTheModelHasIt() throws {
+    let sol = TaskModelChoice(model: "gpt-6.2-sol", effort: "high", fast: false)
+    let fast = sol.nextSpeed(), ultra = fast.nextSpeed(), off = ultra.nextSpeed()
+    #expect(fast.speedName == "Fast" && fast.serviceTier == "priority")
+    #expect(ultra.speedName == "Ultrafast" && ultra.serviceTier == "ultrafast")
+    #expect(off == sol && off.serviceTier == nil)
+    // Astra has Fast only, so Ultrafast becomes Fast there and its bolt goes straight back to off.
+    let astra = ultra.choosing("gpt-6.3-astra")
+    #expect(astra.speedName == "Fast" && astra.serviceTier == "priority" && !astra.nextSpeed().fast)
+    // Ending Fast ends Ultrafast with it.
+    var ended = ultra; ended.fast = false
+    #expect(ended == sol)
+    // Choices saved before Ultrafast still load, and Ultrafast survives a save.
+    let old = try JSONDecoder().decode(TaskModelChoice.self, from: Data(#"{"model":"gpt-6.2-sol","effort":"high","fast":true}"#.utf8))
+    #expect(old == fast)
+    #expect(try JSONDecoder().decode(TaskModelChoice.self, from: JSONEncoder().encode(ultra)) == ultra)
+}
+
+@Test func savedCodexChoicesMoveToTheCurrentSolAndAstra() {
+    #expect(TaskModelChoice.models(for: .codex).map(\.id) == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"])
     let sol = TaskModelChoice(model: "gpt-6.1-sol", effort: "ultra", fast: true)
     #expect(sol.name == "GPT-6.1 Sol" && sol.current == TaskModelChoice(model: "gpt-6.2-sol", effort: "ultra", fast: true))
-    #expect(TaskModelChoice(model: "gpt-6-astra", effort: "high", fast: false).current.model == "gpt-6.2-astra")
     #expect(TaskModelChoice.standard.model == "gpt-6.2-sol")
+
+    let original = TaskModelChoice(model: "gpt-6-astra", effort: "high", fast: false)
+    let previous = TaskModelChoice(model: "gpt-6.2-astra", effort: "xhigh", fast: true)
+    let astra = TaskModelChoice(model: "gpt-6.3-astra", effort: "xhigh", fast: true)
+    #expect(original.name == "GPT-6 Astra" && original.current.model == astra.model)
+    #expect(previous.name == "GPT-6.2 Astra" && previous.current == astra)
+    #expect(astra.name == "GPT-6.3 Astra")
+    #expect(TaskModelChoice.current([original.model: original, previous.model: previous]) == [astra.model: astra])
 }
 
 @Test func onlyTheLargestModelsAreCostlyForTheRunner() {
     #expect(ClaudeRunnerState.isCostly(model: "claude-opus-5-5") && ClaudeRunnerState.isCostly(model: "claude-fable-5-2"))
     #expect(ClaudeRunnerState.isCostly(model: "Claude-Opus-4-1"))
     #expect(!ClaudeRunnerState.isCostly(model: "claude-sonnet-5-5") && !ClaudeRunnerState.isCostly(model: "claude-haiku-5-5"))
+}
+
+@Test func boardDispatchHistoryIsScopedButTheClaudeQueueSpansLiveWorkspaces() throws {
+    let store = try claudeStore()
+    let home = try store.defaultWorkspace()
+    let work = try store.createWorkspace(name: "Work")
+    let local = try store.scoped(to: home.id).create(FaciendaTask(title: "Local Codex task"))
+    let remote = try claudeTask(store.scoped(to: work.id))
+    let codex = try store.enqueueDispatch(taskId: local.id)
+    let claude = try store.enqueueDispatch(taskId: remote.id)
+
+    #expect(try store.dispatches(inWorkspace: home.id).map(\.id) == [codex.id])
+    #expect(try store.dispatches(forTask: remote.id).map(\.id) == [claude.id])
+    #expect(try store.queuedClaudeStarts().map(\.id) == [claude.id])
+
+    try store.handOffToClaudeComposer(claude.id)
+    #expect(try store.queuedClaudeStarts().isEmpty)
+    #expect(try store.dispatch(claude.id)?.awaitsClaudeSend == true)
 }
 
 @Test func claudeStartsNeverReachTheCodexRunnerAndOpenInTheComposer() throws {
@@ -327,20 +370,22 @@ private func isSet(_ alarm: FaciendaStore.ClaudeRunnerAlarm) -> Bool { if case .
     #expect(try store.claudeRunnerAlarm("local_other") == .missing)
 }
 
-@Test func runnerWaitReturnsWhenWorkArrives() async throws {
+@Test func runnerWaitReturnsWhenWorkArrives() throws {
     let store = try claudeStore()
     try bindClaude(store)
     let task = try claudeTask(store)
     let start = try store.enqueueDispatch(taskId: task.id)
     try store.handOffToClaudeComposer(start.id)
-    let waiting = Task.detached { try store.waitForClaudeWork(runnerId: "local_runner", seconds: 5) }
-    try await Task.sleep(for: .milliseconds(150))
     let producer = try FaciendaStore(url: store.url)
-    try producer.attachClaudeSession(dispatchId: start.id, sessionId: "local_worker", cliSessionId: nil, cwd: nil)
-    #expect(try await waiting.value)
+    // The CLI wait blocks a thread. Its producer must not depend on Swift's cooperative executor.
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) {
+        do { try producer.attachClaudeSession(dispatchId: start.id, sessionId: "local_worker", cliSessionId: nil, cwd: nil) }
+        catch { Issue.record(error) }
+    }
+    #expect(try store.waitForClaudeWork(runnerId: "local_runner", seconds: 5))
 }
 
-@Test func runnerWaitOutlastsABusyLibrary() async throws {
+@Test func runnerWaitOutlastsABusyLibrary() throws {
     let store = try claudeStore()
     try bindClaude(store)
     let task = try claudeTask(store)
@@ -353,11 +398,13 @@ private func isSet(_ alarm: FaciendaStore.ClaudeRunnerAlarm) -> Bool { if case .
     let other = try DatabaseQueue(path: store.url.path, configuration: holding)
     try other.inDatabase { try $0.execute(sql: "BEGIN IMMEDIATE") }
     let impatient = try FaciendaStore(url: store.url, busyTimeout: 0.1)
-    let waiting = Task.detached { try impatient.waitForClaudeWork(runnerId: "local_runner", seconds: 3) }
-    try await Task.sleep(for: .milliseconds(500))
-    try other.inDatabase { try $0.execute(sql: "ROLLBACK") }
-    try store.attachClaudeSession(dispatchId: start.id, sessionId: "local_worker", cliSessionId: nil, cwd: nil)
-    #expect(try await waiting.value)
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+        do {
+            try other.inDatabase { try $0.execute(sql: "ROLLBACK") }
+            try store.attachClaudeSession(dispatchId: start.id, sessionId: "local_worker", cliSessionId: nil, cwd: nil)
+        } catch { Issue.record(error) }
+    }
+    #expect(try impatient.waitForClaudeWork(runnerId: "local_runner", seconds: 3))
 }
 
 @Test func claudeFoldersGetFaciendaToolsWithoutTouchingForeignFiles() throws {

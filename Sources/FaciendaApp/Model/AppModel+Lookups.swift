@@ -51,6 +51,25 @@ extension AppModel {
         blocker.kind == "task" ? blocker.prerequisiteId.flatMap(libraryTask)?.state == .done : blocker.isMet(tasks: [])
     }
 
+    /// Notes what is here when the bar's words change. The same words can search again much later, when a group's sheet
+    /// folds or the board comes back, and must not hide a task added in between. Empty words end the search.
+    func startSearch(_ query: String) {
+        guard searchStart.query != query else { return }
+        searchStart = (query, query.isEmpty ? [] : Set(tasks.map(\.id)))
+    }
+
+    /// Words that came along from another workspace leave this board whole until they change, and nothing it was
+    /// narrowed to before stays behind.
+    func setSearchAside(_ query: String) {
+        if !search.isEmpty { search = "" }
+        searchStart = (query, [])
+    }
+
+    /// Words that found nothing when they were typed never start narrowing the board because a new task has them.
+    func narrowsBoard(_ query: String, matching ids: Set<String>) -> Bool {
+        searchStart.query == query ? !searchStart.ids.isDisjoint(with: ids) : !ids.isEmpty
+    }
+
     /// Reuse the omnibar's complete matches, including those beyond its eight visible results.
     func filterBoard(_ query: String, matching ids: Set<String>) {
         if search != query { search = query }
@@ -87,10 +106,15 @@ extension AppModel {
         _ = taskPlaces
         if let board = derived.board { return board }
         let known = Set(groups.map(\.id))
+        // A search narrows what was here when its words were typed; a task added since shows whatever it says.
+        let searched = searchStart.query == search ? searchStart.ids : nil
         let recent = Date().addingTimeInterval(-3 * 86400)
         var lists: [String?: [(task: FaciendaTask, key: Double)]] = [:]
         for task in tasks {
-            if let found { guard found.contains(task.id), task.state != .dropped else { continue } }
+            if let found {
+                let added = searched.map { !$0.contains(task.id) } ?? false
+                guard found.contains(task.id) || added, task.state != .dropped else { continue }
+            }
             else { guard task.state.isOpen || (task.state == .done && task.updatedAt > recent) else { continue } }
             lists[members[task.id].flatMap { known.contains($0) ? $0 : nil }, default: []].append((task, boardKey(task)))
         }

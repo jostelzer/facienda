@@ -41,6 +41,8 @@ import FaciendaBridge
     /// A task list asked for (⌘2, Go to Done…), until the board has turned on its chips.
     var requestedList: Destination?
     var search = "" { didSet { derived.search = nil; derived.board = nil } }
+    /// The bar's words, and the tasks that were here when they were typed.
+    @ObservationIgnored var searchStart: (query: String, ids: Set<String>) = ("", [])
     var showCapture = false
     var showSettings = false
     /// The pane Settings opens on; back to General once it closes.
@@ -191,7 +193,10 @@ import FaciendaBridge
     var capturing = false
     var dispatching = false
     var startingTaskID: String?
-    var composerRequest = ""
+    var composerRequest = "" {
+        didSet { composerHasWords = composerRequest.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) } }
+    }
+    private(set) var composerHasWords = false
     var composerAttachments: [URL] = []
     /// The model for the next task. The last choice is remembered across launches.
     var composerModel = AppModel.savedComposerModel() {
@@ -216,12 +221,11 @@ import FaciendaBridge
         if TaskModelChoice.efforts(for: next.provider).contains(effort) { next.effort = effort }
         composerModel = next
     }
-    /// Switches Fast for a model, picking it if it isn't the chosen one yet.
+    /// Steps a model's speed (off, Fast, Ultrafast where it has it), picking the model if it isn't the chosen one yet.
     func toggleComposerFast(_ id: String) {
-        var next = composerChoice(id)
+        let next = composerChoice(id)
         guard next.offersFast else { return }
-        next.fast.toggle()
-        composerModel = next
+        composerModel = next.nextSpeed()
     }
 
     // MARK: Codex
@@ -312,30 +316,35 @@ import FaciendaBridge
     var diskNearlyFull: Bool { freeDiskSpace.map { $0 < DiskUsage.lowSpaceThreshold } ?? false }
     @ObservationIgnored var started = false
     @ObservationIgnored var serviceTask: Task<Void, Never>?
-    @ObservationIgnored private var refreshQueued = false
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshRequested = false
+    @ObservationIgnored private var refreshRevision = 0
     @ObservationIgnored var claudeReadQueued = false
     @ObservationIgnored var derived = Derived()
     @ObservationIgnored var folderLookups = FolderLookups()
 
     init(demo: Bool = false, seed: Bool = true, store: FaciendaStore? = nil, codex: CodexConnection? = nil,
-         startDispatcher: @escaping @MainActor (AppModel) -> Void = { DispatcherHost.shared.start(for: $0) }) throws {
+         initialBoard: BoardSnapshot? = nil, startDispatcher: @escaping @MainActor (AppModel) -> Void = { DispatcherHost.shared.start(for: $0) }) throws {
         self.demo = demo
         self.codex = codex ?? CodexConnection(demo: demo)
         self.startDispatcher = startDispatcher
         let opened = try store ?? (demo ? FaciendaStore(url: FileManager.default.temporaryDirectory.appending(path: "FaciendaDemo/\(UUID().uuidString)/Library/facienda.sqlite")) : LibraryHome.open())
         // A whole-library store shows its first workspace.
         let scoped = try opened.workspaceID == nil ? opened.scoped(to: opened.defaultWorkspace().id) : opened
-        let workspace = try scoped.workspace(scoped.workspaceID ?? "")
+        if initialBoard == nil { _ = try scoped.workspace(scoped.workspaceID ?? "") }
         self.store = scoped
-        storageKey = scoped.url.path + "#" + workspace.id
+        storageKey = Self.boardStorageKey(for: scoped)
         if demo && seed { try seedDemo() }
-        refresh()
-        // The task left open here last time opens again, while it is still open work.
-        if !demo, let kept = Self.openedTask(for: storageKey) {
-            if tasksByID[kept]?.state.isOpen == true { select(kept) } else { Self.saveOpenedTask(nil, for: storageKey) }
+        let kept = demo ? nil : Self.openedTask(for: storageKey)
+        perform {
+            let board = try initialBoard ?? BoardSnapshot(store: scoped, selection: kept, restoringSelection: true)
+            selection = board.selection
+            if kept != nil, board.selection == nil { Self.saveOpenedTask(nil, for: storageKey) }
+            apply(board)
         }
     }
 
+    static func boardStorageKey(for store: FaciendaStore) -> String { store.url.path + "#" + (store.workspaceID ?? "") }
     static func openedTaskKey(_ storageKey: String) -> String { "openedTask:" + storageKey }
     static func openedTask(for storageKey: String) -> String? { UserDefaults.standard.string(forKey: openedTaskKey(storageKey)) }
     static func saveOpenedTask(_ id: String?, for storageKey: String) {
@@ -368,87 +377,107 @@ import FaciendaBridge
     var violations: [FaciendaTask] { tasks.filter { !$0.ruleViolations.isEmpty } }
 
     func refresh() {
-        snapshotCache = nil; folderLookups = FolderLookups()
-        perform {
-            workspace = try store.workspace(workspaceID)
-            let all = try store.library.workspaces()
-            otherWorkspaces = all.filter { $0.id != workspaceID }
-            otherGroups = Dictionary(grouping: try store.library.groups().filter { $0.workspaceId != workspaceID }, by: { $0.workspaceId ?? "" })
-            memorySpace = try workspace.map { try store.memorySpace($0.memorySpaceId) }
-            // The library holds every workspace's work; this model keeps its own, less what was archived with its group.
-            let archived = try store.archivedGroupTasks()
-            tasks = try store.tasks().filter { !archived.contains($0.id) }; libraryTasks = try store.library.tasks()
-            let ids = Set(tasks.map(\.id))
-            let dispatches = try store.dispatches()
-            nativeRunner = try store.runnerState(); nativeDispatches = dispatches.filter { ids.contains($0.taskId) }; workspaceSetup = try store.workspaceSetup()
-            loadServiceModel()
-            codexApprovals = Dictionary(grouping: try store.openCodexApprovals().filter { $0.taskId.map(ids.contains) == true }, by: { $0.taskId ?? "" })
-            claudeRunner = try store.claudeRunner()
-            if claudeRunner?.isAwake() == true, !startingWaitingClaude, !waitingClaudeStarts(in: dispatches, tasks: libraryTasks, workspaces: all).isEmpty {
-                Task { await startWaitingClaudeTasks() }
-            }
-            claudeSessions = Dictionary(try store.claudeSessions().filter { ids.contains($0.taskId) }.map { ($0.threadId, $0) }, uniquingKeysWith: { _, last in last })
-            memoryStatus = try store.workspaceMemoryStatus()
-            learnedStatus = try? store.nativeMemoryStatus(spaceID: store.resolvedMemorySpace(nil).id)
-            memorySettings = try store.memorySettings()
-            checkPlans = try store.checkPlans().filter { ids.contains($0.taskId) }
-            blockers = try store.blockers().filter { ids.contains($0.taskId) }; readinessPlans = try store.readinessPlans().filter { ids.contains($0.taskId) }
-            waits = Self.byTask(try store.waits(), \.taskId, in: ids)
-            latestResults = Self.byTask(try store.latestResults(), \.taskId, in: ids)
-            headlines = Self.byTask(try store.headlines(), \.taskId, in: ids)
-            recaps = Self.byTask(try store.recaps(), \.taskId, in: ids)
-            handovers = Self.byTask(try store.handovers(), \.taskId, in: ids)
-            lastMessages = try store.lastMessages().filter { ids.contains($0.key) }
-            chatEnds = try store.chatEnds().filter { ids.contains($0.key) }
-            waitOptions = Self.byTask(try store.waitOptions(), \.taskId, in: ids)
-            nextSteps = Self.byTask(try store.nextSteps(), \.taskId, in: ids)
-            ownSteps = Self.byTask(try store.ownSteps(), \.taskId, in: ids)
-            handedOver = try store.handedOverTasks().intersection(ids)
-            let allLinks = try store.links()
-            links = allLinks.filter { ids.contains($0.taskId) }
-            chatOwners = Dictionary(allLinks.map { ($0.codexThreadId, $0.taskId) }, uniquingKeysWith: { _, last in last })
-            decisions = try store.decisions().filter { ids.contains($0.taskId) }
-            memories = try store.allMemory()
-            workspaceSources = try store.workspaceSources()
-            groups = try store.groups(); archivedGroups = try store.archivedGroups()
-            groupMembers = Dictionary(try store.groupMembers().map { ($0.taskId, $0.groupId) }, uniquingKeysWith: { first, _ in first })
-            taskPlaces = try store.boardPlaces()
-            groupFolders = try store.groupFolders()
-            workspaceFolders = try store.workspaceFolders()
-            planLines = try store.planLines()
-            readMarks = try store.readMarks()
+        refreshRevision += 1
+        perform { apply(try BoardSnapshot(store: store, selection: selection)) }
+    }
 
-            taskContext = try selection.flatMap { try store.latestDispatchContext(taskId: $0) }
-            let report = try selection.flatMap { try store.latestEvent(taskId: $0, kind: "codex.result") }
-            result = report?.payload; resultReportedAt = report?.at
+    private func apply(_ board: BoardSnapshot) {
+        snapshotCache = nil; folderLookups = FolderLookups()
+        workspace = board.workspace
+        otherWorkspaces = board.workspaces.filter { $0.id != workspaceID }
+        otherGroups = board.otherGroups
+        memorySpace = board.memorySpace
+        if tasks != board.tasks { tasks = board.tasks }
+        if libraryTasks != board.libraryTasks { libraryTasks = board.libraryTasks }
+        if nativeDispatches != board.nativeDispatches { nativeDispatches = board.nativeDispatches }
+        nativeRunner = board.nativeRunner; workspaceSetup = board.workspaceSetup
+        applyServiceModel(board.serviceModel)
+        codexApprovals = board.codexApprovals
+        claudeRunner = board.claudeRunner; claudeSessions = board.claudeSessions
+        if claudeRunner?.isAwake() == true, !startingWaitingClaude,
+           board.queuedClaudeStarts.contains(where: { !claudeStartsHeld.contains($0.id) }) {
+            Task { await startWaitingClaudeTasks() }
         }
+        memoryStatus = board.memoryStatus; learnedStatus = board.learnedStatus; memorySettings = board.memorySettings
+        if checkPlans != board.checkPlans { checkPlans = board.checkPlans }
+        if blockers != board.blockers { blockers = board.blockers }
+        readinessPlans = board.readinessPlans
+        waits = board.waits; latestResults = board.latestResults; headlines = board.headlines
+        recaps = board.recaps; handovers = board.handovers
+        lastMessages = board.lastMessages; chatEnds = board.chatEnds
+        waitOptions = board.waitOptions; nextSteps = board.nextSteps; ownSteps = board.ownSteps
+        handedOver = board.handedOver
+        if links != board.links { links = board.links }
+        chatOwners = board.chatOwners
+        if decisions != board.decisions { decisions = board.decisions }
+        memories = board.memories; workspaceSources = board.workspaceSources
+        if groups != board.groups { groups = board.groups }
+        archivedGroups = board.archivedGroups
+        if groupMembers != board.groupMembers { groupMembers = board.groupMembers }
+        if taskPlaces != board.taskPlaces { taskPlaces = board.taskPlaces }
+        groupFolders = board.groupFolders; workspaceFolders = board.workspaceFolders
+        planLines = board.planLines; readMarks = board.readMarks
+        taskContext = board.taskContext
+        result = board.result?.payload; resultReportedAt = board.result?.at
         writeHeadlines()
         loadCovers(); paintMissingCovers()
     }
-    /// One record per task of this workspace, the first one each task has.
-    private static func byTask<Record>(_ records: [Record], _ taskID: KeyPath<Record, String>, in ids: Set<String>) -> [String: Record] {
-        Dictionary(records.filter { ids.contains($0[keyPath: taskID]) }.map { ($0[keyPath: taskID], $0) }, uniquingKeysWith: { first, _ in first })
-    }
+
     func perform(_ action: () throws -> Void) { do { try action() } catch { self.error = error.localizedDescription } }
-    /// Every write posts a notification, so a poll or another process's burst of writes arrives as many at once.
-    /// They are read in one go, a moment later, instead of reloading everything for each.
-    func refreshSoon() {
-        guard !refreshQueued else { return }
-        refreshQueued = true
-        Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(50))
-            guard let self else { return }
-            self.refreshQueued = false
-            self.refresh()
+
+    /// Batch nearby writes. A write that arrives during a read gets a second pass.
+    @discardableResult func refreshSoon() -> Task<Void, Never> {
+        refreshRequested = true
+        if let refreshTask { return refreshTask }
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                guard let self else { return }
+                self.refreshRequested = false
+                await self.refreshInBackground()
+                guard !Task.isCancelled else { return }
+                if !self.refreshRequested { self.refreshTask = nil; return }
+            }
         }
+        refreshTask = task
+        return task
+    }
+
+    func cancelRefresh() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshRequested = false
+    }
+
+    private func refreshInBackground() async {
+        let store = store, selection = selection, revision = refreshRevision
+        let reader = Task.detached(priority: .utility) { try BoardSnapshot(store: store, selection: selection) }
+        let result = await reader.result
+        // An edit or task selection can finish its own refresh while the read is in flight.
+        guard !Task.isCancelled, refreshRevision == revision, self.selection == selection else { return }
+        do { apply(try result.get()) } catch { backgroundFailed(error) }
     }
 
     func select(_ id: String?, reviewed: Bool = false) {
         selection = id
         if reviewed, let id { markReviewed(id) }
-        refresh()
+        // Some callers open a just-created task that is not on the current Board yet.
+        if let id, tasksByID[id] == nil { refresh(); return }
+        refreshRevision += 1
+        snapshotCache = nil
+        taskContext = nil; result = nil; resultReportedAt = nil
+        if let id {
+            perform {
+                taskContext = try store.latestDispatchContext(taskId: id)
+                let report = try store.latestEvent(taskId: id, kind: "codex.result")
+                result = report?.payload; resultReportedAt = report?.at
+            }
+        }
+        refreshSoon()
     }
     func markReviewed(_ id: String) {
+        refreshRevision += 1
+        if refreshTask != nil { refreshRequested = true }
         let now = Date()
         readMarks[id, default: TaskReadMark()].seenAt = now
         perform { try store.markSeen([id: now]) }

@@ -19,14 +19,11 @@ struct TaskChoicesPopover: View {
     let dismiss: () -> Void
     /// What the dock does once an answer is on its way.
     var afterSend: () -> Void = {}
-    /// The suggestion that filled the field, as it was put there. Sent unchanged it counts as a suggestion taken; once
-    /// the user edits it, the words are theirs.
-    @State private var filled: String?
+    @State private var reply = TaskReplyDraft()
     /// What was last sent from here, for the dock's line on what became of it.
     @State private var sent: String?
     /// The Pause choice whose field is open.
     @State private var opened: Opened?
-    @State private var message = ""
     /// Pictures and files that go with the answer: pasted, dropped or picked in the dock.
     @State private var files: [URL] = []
     @State private var dropping = false
@@ -51,10 +48,6 @@ struct TaskChoicesPopover: View {
     @State private var messageMic = Dictation()
     @State private var stepMic = Dictation()
     @State private var noteMic = Dictation()
-    /// Where the caret is in each field, so Shift-Return breaks the line there.
-    @State private var carets: [Field: TextSelection] = [:]
-    /// How tall each field's text is. The popover follows an explicit height, but not text wrapping inside a field.
-    @State private var heights: [Field: CGFloat] = [:]
     @FocusState private var focus: Field?
     private enum Field { case message, step, note }
     private enum Opened { case watch, need, notYet }
@@ -210,7 +203,7 @@ struct TaskChoicesPopover: View {
             if pause, pausing { pauseChoices }
             composer(pause: pause)
         } else {
-            field(messagePrompt, text: $message, focus: .message, submit: send).disabled(queued || model.demo || sending)
+            field(messagePrompt, text: { replyText }, focus: .message, submit: send).disabled(queued || model.demo || sending)
         }
     }
 
@@ -221,7 +214,7 @@ struct TaskChoicesPopover: View {
         let busy = queued || model.demo || sending
         let shape = RoundedRectangle(cornerRadius: 20)
         let box = VStack(alignment: .leading, spacing: 8) {
-            input(messagePrompt, text: $message, focus: .message, mic: messageMic, submit: send)
+            Input(prompt: messagePrompt, text: { replyText }, focus: $focus, field: .message, mic: messageMic, dock: dock, submit: send)
                 .padding(.leading, 5).padding(.trailing, 4).disabled(busy)
             HStack(spacing: 4) {
                 footActions(pause: pause)
@@ -229,7 +222,7 @@ struct TaskChoicesPopover: View {
                 if model.canOpen(task) { openButton.disabled(model.demo) }
                 ChatModelMenu(model: model, task: task)
                 Group {
-                    MicButton(dictation: messageMic, size: 12) { focus = .message; messageMic.toggle(into: $message, vocabulary: model.dictationVocabulary) }
+                    MicButton(dictation: messageMic, size: 12) { focus = .message; messageMic.toggle(into: replyText, vocabulary: model.dictationVocabulary) }
                     paperclip
                     sendButton
                 }
@@ -276,7 +269,12 @@ struct TaskChoicesPopover: View {
     }
 
     /// An answer can be words, files or both.
-    private var canSend: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty }
+    private var canSend: Bool { reply.hasWords || !files.isEmpty }
+
+    private var replyText: Binding<String> {
+        @Bindable var reply = reply
+        return $reply.text
+    }
 
     /// The dock's answer takes pasted or dropped pictures and files, as the top bar does for a new task. A popover is
     /// too small to hold them.
@@ -326,12 +324,15 @@ struct TaskChoicesPopover: View {
     /// It shows the very words a click sends, on one line; what the agent recommends and why wait under the pointer.
     @ViewBuilder private var dockSuggestion: some View {
         if !asked, let handover = model.handover(for: task), let recommendation = handover.recommendation {
-            let reply = CodexApproval.visible(handover.reply ?? recommendation)
+            let words = CodexApproval.visible(handover.reply ?? recommendation)
             // Words the user is writing, or files they added, are their answer; a click must not send something else.
-            let own = canSend && !isFilled(reply)
-            Suggestion(provider: model.agent(for: task), words: reply,
-                       about: [recommendation == reply ? nil : recommendation, handover.why, handover.memory.map { "From memory: " + $0 }].compactMap { $0 },
-                       on: isFilled(reply), send: { sendSuggestion(reply) }, edit: { toggle(reply) })
+            let selected = reply.selectedSuggestion == words
+            let own = canSend && !selected
+            Suggestion(provider: model.agent(for: task), words: words,
+                       about: [recommendation == words ? nil : recommendation, handover.why, handover.memory.map { "From memory: " + $0 }].compactMap { $0 },
+                       on: selected, send: { sendSuggestion(words) }, edit: {
+                           if reply.toggleSuggestion(words) { focus = .message }
+                       })
                 .disabled(own || queued || model.demo || sending)
                 .opacity(own ? 0.45 : 1)
                 .animation(Motion.fade, value: own)
@@ -383,11 +384,11 @@ struct TaskChoicesPopover: View {
     }
 
     private func send() {
-        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !files.isEmpty, !sending else { return }
         // Words an agent wrote, sent as they stood, are a suggestion taken and not the user's own: memory learns from
         // what the user says, and must not learn an agent's wording as theirs.
-        let own = text != filled?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let own = reply.isUserAuthored(text)
         guard !files.isEmpty else {
             if model.reply(to: task, text: text, reveal: false, userAuthored: own) { wasSent(text, own: own) }
             return
@@ -407,22 +408,11 @@ struct TaskChoicesPopover: View {
     }
 
     private func wasSent(_ text: String, own: Bool) {
-        sent = text.isEmpty ? nil : text; filled = nil
+        sent = text.isEmpty ? nil : text; reply.clearSuggestion()
         // The answer is on its way and the dock has no moves to keep, so the user is back on the board for the next task.
-        if dock { message = ""; afterSend() }
+        if dock { reply.text = ""; afterSend() }
         // The popover asks whether a reply made before is worth keeping as a move.
         else if own { lookForRepeatedReply(text) } else { dismiss() }
-    }
-
-    /// Edit puts the suggestion in the field to change before sending, every character spelled out as it was shown.
-    private func fill(_ text: String) {
-        let shown = CodexApproval.visible(text)
-        message = shown; filled = shown; focus = .message
-    }
-    private func isFilled(_ text: String) -> Bool { filled != nil && message == filled && filled == CodexApproval.visible(text) }
-    /// A second click takes the suggestion out of the field again.
-    private func toggle(_ text: String) {
-        if isFilled(text) { message = ""; filled = nil } else { fill(text) }
     }
 
     // MARK: The dock: what became of the task
@@ -576,7 +566,7 @@ struct TaskChoicesPopover: View {
     }
 
     @ViewBuilder private var stepComposer: some View {
-        field("What do you need to do? Add a time for a reminder", text: $stepText, focus: .step, submit: submitStep)
+        field("What do you need to do? Add a time for a reminder", text: { $stepText }, focus: .step, submit: submitStep)
         if reading { ChoiceProgress(text: "Reading…") }
         if let readBack, readBack.from == stepText {
             ChoiceRow(title: readBack.step, detail: readBack.at.map { "Reminds you " + WaitChoices.when($0) } ?? "No reminder",
@@ -619,7 +609,7 @@ struct TaskChoicesPopover: View {
         let reminder = model.wait(for: task)?.plan.wakeTime.map { "Reminds you " + WaitChoices.when($0) }
         ChoiceRow(title: "Did it: " + step.text, detail: reminder, symbol: "checkmark", highlighted: enterFree) { finish() }
             .keyboardShortcut(enterFree ? .defaultAction : nil)
-        if hasChat { field("Anything for the agent? (optional)", text: $note, focus: .note, submit: finish) }
+        if hasChat { field("Anything for the agent? (optional)", text: { $note }, focus: .note, submit: finish) }
         ChoiceRow(title: "Not yet, remind me…", symbol: "clock", tint: Palette.amber) { opened = opened == .notYet ? nil : .notYet }
         if opened == .notYet { WaitChoices(model: model, task: task, remindersOnly: true, parked: parked, dismiss: dismiss) }
         ChoiceRow(title: "Not doing it after all", symbol: "xmark", tint: Palette.amber) { model.dropStep(task); dismiss() }
@@ -670,37 +660,55 @@ struct TaskChoicesPopover: View {
     }
 
     /// A field with a mic; Enter waits for the last spoken words before it acts, Shift-Enter starts a new line.
-    private func field(_ prompt: String, text: Binding<String>, focus field: Field, submit: @escaping () -> Void) -> some View {
+    private func field(_ prompt: String, text: @escaping () -> Binding<String>, focus field: Field, submit: @escaping () -> Void) -> some View {
         let mic = microphone(field)
         return HStack(spacing: 4) {
-            input(prompt, text: text, focus: field, mic: mic, submit: submit)
-            MicButton(dictation: mic, size: dock ? 12 : 11) { focus = field; mic.toggle(into: text, vocabulary: model.dictationVocabulary) }
+            Input(prompt: prompt, text: text, focus: $focus, field: field, mic: mic, dock: dock, submit: submit)
+            MicButton(dictation: mic, size: dock ? 12 : 11) { focus = field; mic.toggle(into: text(), vocabulary: model.dictationVocabulary) }
         }
             .choiceField(focused: focus == field)
             .padding(.horizontal, dock ? 0 : 4).padding(.vertical, 3)
     }
 
     /// The words of a field, growing to eight lines.
-    private func input(_ prompt: String, text: Binding<String>, focus field: Field, mic: Dictation, submit: @escaping () -> Void) -> some View {
-        let caret = Binding<TextSelection?>(get: { carets[field] }, set: { carets[field] = $0 })
-        return TextField(prompt, text: text, selection: caret, axis: .vertical).textFieldStyle(.plain).font(.system(size: dock ? 13 : 12))
-            .lineLimit(1...8).frame(height: heights[field])
-            .background(alignment: .topLeading) {
-                // A trailing line break still needs its empty line.
-                Text(text.wrappedValue.isEmpty || text.wrappedValue.hasSuffix("\n") ? text.wrappedValue + " " : text.wrappedValue)
-                    .font(.system(size: dock ? 13 : 12)).lineLimit(8).fixedSize(horizontal: false, vertical: true).hidden()
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heights[field] = $0 }
-            }
-            .focused($focus, equals: field)
-            .onKeyPress(.return, phases: .down) { press in
-                guard press.modifiers.contains(.shift), !mic.isActive else { return .ignored }
-                var selection = caret.wrappedValue
-                text.wrappedValue.breakLine(at: &selection)
-                caret.wrappedValue = selection
-                return .handled
-            }
-            .onSubmit { mic.finishing(submit) }
-            .accessibilityLabel(prompt)
+    private struct Input: View {
+        let prompt: String
+        /// Resolve the binding here so draft edits only redraw the field.
+        let text: () -> Binding<String>
+        let focus: FocusState<Field?>.Binding
+        let field: Field
+        let mic: Dictation
+        let dock: Bool
+        let submit: () -> Void
+        @State private var caret: TextSelection?
+        @State private var height: CGFloat?
+
+        var body: some View {
+            let text = text()
+            TextField(prompt, text: text, selection: $caret, axis: .vertical).textFieldStyle(.plain)
+                .lineLimit(1...8)
+                .frame(height: dock ? nil : height)
+                .background(alignment: .topLeading) {
+                    if !dock {
+                        // A popover needs an explicit height to follow text wrapping.
+                        let words = text.wrappedValue
+                        Text(words.isEmpty || words.hasSuffix("\n") ? words + " " : words)
+                            .lineLimit(8).fixedSize(horizontal: false, vertical: true).hidden()
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+                    }
+                }
+                .font(.system(size: dock ? 13 : 12))
+                .focused(focus, equals: field)
+                .onKeyPress(.return, phases: .down) { press in
+                    guard press.modifiers.contains(.shift), !mic.isActive else { return .ignored }
+                    var selection = caret
+                    text.wrappedValue.breakLine(at: &selection)
+                    caret = selection
+                    return .handled
+                }
+                .onSubmit { mic.finishing(submit) }
+                .accessibilityLabel(prompt)
+        }
     }
 
     private func microphone(_ field: Field) -> Dictation {

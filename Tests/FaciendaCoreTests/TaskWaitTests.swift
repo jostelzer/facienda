@@ -24,6 +24,33 @@ private let hour: TimeInterval = 3600
     #expect(try store.claimWaitNotices(now: now.addingTimeInterval(3 * hour)).isEmpty)
 }
 
+@Test func aWaitThatEndsDuringWorkStaysQuiet() throws {
+    let store = try waitStore(), now = Date()
+    let task = try store.create(FaciendaTask(title: "Draft", state: .running))
+    try store.park(task.id, plan: WaitPlan(conditions: [.time(now.addingTimeInterval(hour))]), now: now)
+    #expect(try store.claimWaitNotices(now: now.addingTimeInterval(2 * hour)).isEmpty)
+    #expect(try store.wait(task.id)?.state == "met")
+    #expect(try store.task(task.id).state == .running)
+    try store.saveResult(taskId: task.id, text: "Draft ready")
+    #expect(try store.task(task.id).state == .needsMe)
+    #expect(try store.claimWaitNotices(now: now.addingTimeInterval(3 * hour)).isEmpty)
+}
+
+@Test func remindersCheckForResumedWorkBeforeDelivery() throws {
+    let store = try waitStore(), now = Date()
+    let task = try store.create(FaciendaTask(title: "Draft", state: .scheduled, returnAt: now.addingTimeInterval(-60)))
+    let due = try #require(try store.claimDue(now: now).first)
+    #expect(try store.taskForNotification(due.id)?.state == .needsMe)
+    try store.enqueueDispatch(taskId: task.id)
+    #expect(try store.taskForNotification(due.id) == nil)
+    let start = try #require(try store.claimDispatch(runnerId: "runner"))
+    try saveEmptyDiscovery(store, start)
+    _ = try store.beginDispatch(start.id, runnerId: "runner")
+    try store.acknowledgeDispatch(start.id, runnerId: "runner", threadId: "chat")
+    #expect(try store.task(task.id).state == .running)
+    #expect(try store.taskForNotification(due.id) == nil)
+}
+
 @Test func dependencyWaitStartsWorkWhenThePrerequisiteIsDone() throws {
     let store = try waitStore()
     let first = try store.create(FaciendaTask(title: "Measure")), task = try store.create(FaciendaTask(title: "Order", state: .needsMe, nextAction: "Order"))

@@ -1,10 +1,10 @@
 import SwiftUI
 import FaciendaCore
 
-/// Model, reasoning and Fast mode for the next task: one chip in the composer, the top bar and the planner.
+/// Model, reasoning and speed (Fast, or Ultrafast where Codex offers it) for the next task: one chip in the composer, the top bar and the planner.
 /// The model also decides the app the task runs in: Codex or Claude. Each model row carries its own reasoning and Fast,
 /// so a model and its settings take one click: the name picks it as it last was, a dot picks it at that level, and
-/// either closes the chooser. Fast keeps it open.
+/// either closes the chooser. The bolt keeps it open.
 struct ModelChoiceMenu: View {
     @Bindable var model: AppModel
     /// Drawn as a chip with its own edge, for places where it sits inside another field or header.
@@ -19,7 +19,7 @@ struct ModelChoiceMenu: View {
                 Text(choice.name).foregroundStyle(Palette.ink)
                 Text("·").foregroundStyle(Palette.muted)
                 Text(TaskModelChoice.effortName(choice.effort)).foregroundStyle(Palette.muted)
-                if choice.fast { Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundStyle(Palette.amber) }
+                if choice.speedName != nil { SpeedMark(ultrafast: choice.isUltrafast) }
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Palette.muted)
             }
             .padding(.horizontal, boxed ? 8 : 0).frame(height: boxed ? 24 : nil)
@@ -29,7 +29,7 @@ struct ModelChoiceMenu: View {
         }
         .buttonStyle(.plain).fixedSize().font(.system(size: 12, weight: .medium))
         .help("Model, reasoning and speed for the next task. \(choice.provider.name) runs it.")
-        .accessibilityLabel("Model: \(choice.provider.name) \(choice.name), \(TaskModelChoice.effortName(choice.effort)) reasoning\(choice.fast ? ", Fast" : "")")
+        .accessibilityLabel("Model: \(choice.provider.name) \(choice.name), \(TaskModelChoice.effortName(choice.effort)) reasoning\(choice.speedName.map { ", \($0)" } ?? "")")
         .accessibilityIdentifier("taskModel")
         .popover(isPresented: $choosing, arrowEdge: .bottom) { ModelChoicePanel(model: model) { choosing = false } }
     }
@@ -151,18 +151,40 @@ struct ModelRow: View {
         }
     }
 
-    /// Like the dots, the bolt shows a model's Fast only where you look; elsewhere it just says the model offers it.
+    /// Like the dots, the bolt shows a model's speed only where you look; elsewhere it just says the model offers it.
+    /// Each click steps it: off, Fast, then Ultrafast on a model that has it.
     private func bolt(_ toggleFast: @escaping () -> Void) -> some View {
-        let on = settings.fast && (selected || hovering)
+        let shown = (selected || hovering) ? settings.speedName : nil
         return Button(action: toggleFast) {
-            Image(systemName: on ? "bolt.fill" : "bolt").font(.system(size: 10))
-                .foregroundStyle(on ? Palette.amber : Palette.muted)
-                .frame(width: 20, height: 18).contentShape(Circle())
+            Group {
+                if shown != nil { SpeedMark(ultrafast: settings.isUltrafast) }
+                else { Image(systemName: "bolt").font(.system(size: 10)).foregroundStyle(Palette.muted) }
+            }
+            .frame(width: 20, height: 18).contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help(on ? "Fast is on for \(name). For the next task only." : "Fast mode for \(name): for the next task only. Faster, billed higher.")
-        .accessibilityLabel("Fast mode for \(name)")
-        .accessibilityAddTraits(on ? .isSelected : [])
+        .help(boltHelp(shown))
+        .accessibilityLabel("Speed for \(name)")
+        .accessibilityValue(shown ?? "Standard")
+        .accessibilityAddTraits(shown != nil ? .isSelected : [])
+    }
+
+    private func boltHelp(_ shown: String?) -> String {
+        let more = settings.offersUltrafast ? "Click for Fast, again for Ultrafast." : "Click for Fast."
+        switch shown {
+        case "Ultrafast": return "Ultrafast is on for \(name): its fastest answers. For the next task only."
+        case "Fast": return "Fast is on for \(name). For the next task only." + (settings.offersUltrafast ? " Click again for Ultrafast." : "")
+        default: return "Speed for \(name), for the next task only. Faster, billed higher. " + more
+        }
+    }
+}
+
+/// Fast is one bolt; Ultrafast is the bolt in a filled circle, so the two read apart at a glance.
+struct SpeedMark: View {
+    let ultrafast: Bool
+    var body: some View {
+        Image(systemName: ultrafast ? "bolt.circle.fill" : "bolt.fill")
+            .font(.system(size: ultrafast ? 12 : 10)).foregroundStyle(Palette.amber)
     }
 }
 

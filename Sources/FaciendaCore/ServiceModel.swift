@@ -43,7 +43,7 @@ extension FaciendaStore {
         try db.read { db in
             guard let row = try Row.fetchOne(db, sql: "SELECT provider, model FROM serviceModel WHERE id = 1"),
                   let provider = AgentProvider(rawValue: row["provider"]) else { return nil }
-            return ServiceModelChoice(provider: provider, model: row["model"])
+            return ServiceModelChoice(provider: provider, model: TaskModelChoice.current(row["model"]))
         }
     }
 

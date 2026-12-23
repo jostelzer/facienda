@@ -8,7 +8,7 @@ struct WorkspaceMenuItems: View {
     var body: some View {
         ForEach(workspaces.workspaces) { workspace in
             Button {
-                _ = workspaces.open(workspace)
+                Task { await workspaces.switchTo(workspace) }
             } label: {
                 if workspace.id == workspaces.current?.id {
                     Label(workspace.name, systemImage: "checkmark")

@@ -919,6 +919,11 @@ struct GoalsView: View {
 
     private func drop(_ payloads: [String], sub: String, line: String?) -> Bool {
         target = nil
+        // A row of today's list dropped on a subgoal goes under it.
+        if let row = payloads.lazy.compactMap({ $0.hasPrefix(TodayList.dragMark) ? String($0.dropFirst(TodayList.dragMark.count)) : nil }).first.flatMap(goals.todayRow) {
+            withAnimation(Motion.move) { goals.place([row], under: sub) }
+            return true
+        }
         guard let id = Self.dropped(payloads) else { return false }
         withAnimation(Motion.move) { goals.file(task: id, under: line, subgoal: sub) }
         return true

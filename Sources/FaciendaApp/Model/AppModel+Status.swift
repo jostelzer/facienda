@@ -176,6 +176,9 @@ extension AppModel {
         if let sent = unanswered(for: task), sent.words != said, sent.at > (end?.answeredAt ?? .distantPast) {
             said = sent.words; answer = nil
         }
+        // A turn can answer while a background job still runs. Keep the row quiet until the task comes back.
+        let workingNow = task.state == .running && status(for: task) == .working
+        if workingNow { answer = nil }
         // Before the chat is read, or before it has any words, the request is the user's words. One that is only the
         // name again is left out: the row says it already.
         if said == nil, answer == nil {
@@ -187,7 +190,7 @@ extension AppModel {
             let agent = agent(for: task).name
             // A start on its way already says so in the row's status line; words sent on are the user's own.
             if pendingDispatch(for: task.id)?.kind == "reply" { working = "On its way to \(agent)" }
-            else if status(for: task) == .working { working = "\(agent) is working" }
+            else if workingNow { working = "\(agent) is working" }
         }
         guard said != nil || answer != nil || working != nil else { return nil }
         return RowExchange(said: said, answer: answer, working: working)
@@ -218,6 +221,7 @@ extension AppModel {
     /// Nil when there is nothing worth a line: the glyph already says "not started" or "running".
     func subtitle(for task: FaciendaTask) -> String? {
         if let line = statusLine(for: task) { return line }
+        if task.state == .running && status(for: task) == .working { return nil }
         return newsLine(for: task)
     }
 

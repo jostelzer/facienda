@@ -143,6 +143,15 @@ extension FaciendaStore {
         }
     }
 
+    /// Work can resume between claiming a reminder and sending it, including while another alert goes out.
+    public func taskForNotification(_ id: String) throws -> FaciendaTask? {
+        try db.read { db in
+            guard let task = try FaciendaTask.fetchOne(db, key: id), task.state == .needsMe,
+                  try !Self.hasDispatchUnderway(db, taskId: id) else { return nil }
+            return task
+        }
+    }
+
     /// Ends a wait quietly: nothing is announced, and what parking added is removed.
     func cancel(_ db: Database, _ wait: inout TaskWait, now: Date) throws {
         try release(db, wait, now: now)
@@ -259,8 +268,8 @@ extension FaciendaStore {
             // A delivery that cannot be queued falls back to bringing the task to the user.
             delivered = (try? queueDispatch(db, taskId: task.id, triggerKey: "wait:\(task.id):\(Int(wait.createdAt.timeIntervalSince1970))", message: wait.plan.then == .tell || !note.isEmpty ? note : nil, source: .app)) != nil
         }
-        // The app announces what it brings to the user; handed-over work speaks for itself.
-        if delivered { wait.notifiedAt = now; try wait.update(db) }
+        // Work already running or just handed over comes back on its own, without a reminder.
+        if delivered || task.state == .running { wait.notifiedAt = now; try wait.update(db) }
         if task.state != .running {
             task.state = .needsMe; task.checkAt = nil; task.returnAt = now
             if !delivered {

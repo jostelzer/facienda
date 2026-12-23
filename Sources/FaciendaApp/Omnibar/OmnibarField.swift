@@ -24,7 +24,6 @@ struct OmnibarField: View {
     @State private var flash = false
     @State private var slotWidth: CGFloat = 0
     @State private var fieldWidth: CGFloat = 0
-    @State private var textWidth: CGFloat = 0
     @State private var dropping = false
     private var model: AppModel { omnibar.model }
     /// Results follow the text and the page. Letting a lit group go brings back the results for what was typed.
@@ -33,23 +32,30 @@ struct OmnibarField: View {
     }
     /// The most the bar can take.
     private var room: CGFloat { min(widest, slotWidth + spare) }
-    /// Wide enough for the text on one line beside the chips.
-    private var needed: CGFloat { textWidth + slotWidth - fieldWidth + 8 }
     /// Lines the bar shows before it scrolls: about 60% of the window, and never fewer than six.
     private var tallest: Int { max(6, Int(reach * 0.6 / 19)) }
-    private var wraps: Bool { omnibar.query.contains(where: \.isNewline) || needed > room }
+    private static let fontSize: CGFloat = 15
 
     var body: some View {
+        let lines = omnibar.query.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        // Measure outside the view tree so a keystroke doesn't schedule another geometry update.
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: Self.fontSize)]
+        let textWidth = lines.reduce(CGFloat.zero) { width, line in
+            max(width, (String(line) as NSString).size(withAttributes: attributes).width)
+        }
+        let needed = textWidth + slotWidth - fieldWidth + 8
+        let wraps = lines.count > 1 || needed > room
+        let reading = omnibar.reading
         // The top bar keeps one line's height; the bar spills down over the page beneath it.
         Color.clear.frame(height: 40)
             // While dictating it takes all the room, for the outlines of the voice not yet written down.
             .frame(minWidth: max(280, focused ? (omnibar.dictation.isActive ? room : min(room, needed)) : 0), maxWidth: widest)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { slotWidth = $0 }
-            .overlay(alignment: .top) { bar }
+            .overlay(alignment: .top) { bar(wraps: wraps, reading: reading) }
             .onChange(of: wraps, initial: true) { _, now in omnibar.wraps = now }
     }
 
-    private var bar: some View {
+    private func bar(wraps: Bool, reading: BarReading?) -> some View {
         HStack(alignment: .top, spacing: 8) {
             // The mic opens the bar, where the eye starts: a 30 pt target that keeps the bar one line tall.
             MicButton(dictation: omnibar.dictation, shortcut: "⌘D", size: 16, look: .lead) { focused = true; omnibar.toggleDictation() }
@@ -63,7 +69,7 @@ struct OmnibarField: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 TextField(placeholder, text: $omnibar.query, selection: $selection, axis: .vertical)
-                    .textFieldStyle(.plain).font(.system(size: 15))
+                    .textFieldStyle(.plain).font(.system(size: Self.fontSize))
                     // Most of the window, then it scrolls. Out of focus the bar is one line again.
                     // The prompt stays on one line; only text the user writes may need more.
                     .lineLimit(focused && !omnibar.query.isEmpty ? tallest : 1)
@@ -77,10 +83,6 @@ struct OmnibarField: View {
                     // If the field commits Return itself, the result is the same.
                     .onSubmit { omnibar.submit() }
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { fieldWidth = $0 }
-                    .background(alignment: .leading) {
-                        Text(omnibar.query).font(.system(size: 15)).fixedSize().hidden()
-                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth = $0 }
-                    }
                     .accessibilityLabel("Start a task, search, or ask")
                     .accessibilityIdentifier("omnibar")
                 if !omnibar.attachments.isEmpty { AttachmentRow(omnibar: omnibar) }
@@ -93,7 +95,7 @@ struct OmnibarField: View {
             } else if let confirmation = omnibar.confirmation {
                 Label(confirmation, systemImage: "checkmark").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.green)
                     .frame(height: 24).transition(.opacity)
-            } else if let reading = omnibar.reading {
+            } else if let reading {
                 ReadingLine(reading: reading, nudge: omnibar.readingNudge).transition(.opacity)
             } else if omnibar.readingNow {
                 // Something is being read: a reading may follow. Quiet, so plain typing is never interrupted.
@@ -121,9 +123,9 @@ struct OmnibarField: View {
         .anchorPreference(key: OmnibarAnchorKey.self, value: .bounds) { $0 }
         .takesAttachments(omnibar, focus: $focused, dropping: $dropping)
         .animation(Motion.fade, value: omnibar.confirmation)
-        .animation(Motion.fade, value: omnibar.reading)
+        .animation(Motion.fade, value: reading)
         // The board rings what the reading acts on.
-        .onChange(of: omnibar.reading?.taskID, initial: true) { _, id in if model.readingTarget != id { model.readingTarget = id } }
+        .onChange(of: reading?.taskID, initial: true) { _, id in if model.readingTarget != id { model.readingTarget = id } }
         .onDisappear { model.readingTarget = nil }
         .onChange(of: focused) { _, now in
             guard now else { return }

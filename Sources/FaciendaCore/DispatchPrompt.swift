@@ -160,8 +160,8 @@ public enum DispatchPrompt {
         return lines.joined(separator: "\n")
     }
 
-    /// All a task's chat is asked: to work as it would on any request. Its answer is read from the chat itself.
-    static let work = "Work on this here as you would on any request and answer in this chat, in full: Facienda shows the user your answer from here. Keep the work in this chat, where they can open and steer it. Only the user marks the task done."
+    static let quietWork = "Skip progress updates unless requested. Ask when you need input or permission."
+    static let work = "Work here and answer in this chat, in full. Facienda shows the user your answer from here. \(quietWork) Keep the work in this chat, where they can open and steer it. Only the user marks the task done."
 
     /// What Facienda is to the agent: one thing it asks for, and context it offers. Everything else is in the tools' own
     /// descriptions, read when a tool is reached for.
@@ -253,7 +253,7 @@ public enum DispatchPrompt {
 
         \(words)
 
-        Take this as the next turn of this conversation; if it reaches you while you are still working, it steers that work. Answer in this chat, in full: Facienda shows the user your answer from here.
+        Take this as the next turn of this conversation. If it reaches you while you are still working, it steers that work. Answer in this chat, in full. Facienda shows the user your answer from here. \(quietWork)
         Scope: \(task.automationScope.rawValue): \(scopeMeaning(task.automationScope))\(next)
         End the turn with task_update as before: wants or outcome, and a recommendation when there is a real choice. The handle above is its taskId\(tools). If this chat no longer holds your Facienda instructions, read them with facienda_task_instructions, taskId \(handle).
         """

@@ -176,6 +176,9 @@ private let dispatcher = FaciendaStore.codexDispatcherId
     try store.saveServiceModel(.haiku)
     #expect(try FaciendaStore(url: store.url).serviceModel() == .haiku)
     #expect(ServiceModelChoice.current == .haiku)
+    try store.saveServiceModel(ServiceModelChoice(provider: .codex, model: "gpt-6.2-astra"))
+    store.adoptServiceModel()
+    #expect(ServiceModelChoice.current == ServiceModelChoice(provider: .codex, model: "gpt-6.3-astra"))
     #expect(throws: StoreError.self) { try store.saveServiceModel(ServiceModelChoice(provider: .codex, model: "")) }
     ServiceModelChoice.current = .luna
 }

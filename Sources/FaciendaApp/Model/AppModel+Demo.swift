@@ -100,7 +100,10 @@ extension AppModel {
         try library.setGoalReached(flat.id, at: now.addingTimeInterval(-70 * day))
         // Today's list: a few minigoals picked this morning, and what serves no goal.
         for (line, minutes) in [(light, 3.0), (rug, 2), (pick, 1)] { try library.setGoalLinePicked(line.id, true, now: now.addingTimeInterval(-minutes * 60)) }
-        try library.addTodayLine("Return the borrowed drill", now: now.addingTimeInterval(-120))
+        let drill = try library.addTodayLine("Return the borrowed drill", now: now.addingTimeInterval(-120))
+        // A line with no goal that holds a task all the same.
+        let hours = try store.create(FaciendaTask(title: "Ask when the hire shop closes", state: .running))
+        try library.serve(taskId: hours.id, todayLineId: drill.id)
         let parcel = try library.addTodayLine("Post the parcel", now: now.addingTimeInterval(-60))
         try library.setTodayLineTicked(parcel.id, true, now: now)
     }

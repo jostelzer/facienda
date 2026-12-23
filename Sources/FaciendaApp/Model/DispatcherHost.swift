@@ -10,11 +10,11 @@ import FaciendaBridge
 /// one dispatcher holds the queue at a time.
 @MainActor @Observable final class DispatcherHost {
     static let shared = DispatcherHost()
-    enum Mode: Equatable { case stopped, inApp, agent, needsApproval }
+    enum Mode: Equatable, Sendable { case stopped, inApp, agent, needsApproval }
     private(set) var mode: Mode = .stopped
     private(set) var problem: String?
     @ObservationIgnored private var inApp: (library: URL, task: Task<Void, Never>)?
-    @ObservationIgnored private let agent = SMAppService.agent(plistName: "org.facienda.dispatch.plist")
+    @ObservationIgnored private var agentCheck: Task<Void, Never>?
     @ObservationIgnored private var lastRepair = Date.distantPast
 
     static var isInstalledApp: Bool { Bundle.main.bundleURL.standardizedFileURL.path == "/Applications/Facienda.app" }
@@ -24,32 +24,74 @@ import FaciendaBridge
         let library = model.store.url.standardizedFileURL
         // The agent follows the library the app uses; a test or experiment library never gets it.
         if Self.isInstalledApp, library.path == LibraryHome.databaseURL.standardizedFileURL.path {
-            do {
-                if agent.status != .enabled { try agent.register(); UserDefaults.standard.set(Self.agentStamp, forKey: Self.stampKey) }
-                problem = nil
-            } catch { problem = error.localizedDescription }
-            // launchd keeps the agent's signature from when it was registered and refuses a changed binary, as after
-            // an update. A new binary is registered again.
-            if agent.status == .enabled, UserDefaults.standard.string(forKey: Self.stampKey) != Self.agentStamp {
-                UserDefaults.standard.set(Self.agentStamp, forKey: Self.stampKey)
-                lastRepair = Date()
-                reregister()
-            }
-            if agent.status == .enabled {
-                // Allowed is not the same as running: the agent proves it by running. The app then lets go of the
-                // queue, even one it took while the agent was starting, so the two never take turns.
-                if Self.agentRuns || Self.anotherDispatcherHolds(model.nativeRunner) { stopInApp(); mode = .agent; return }
-                // Listed as allowed but not running, for example unloaded by hand: register it again, and deliver from here meanwhile.
-                if Date().timeIntervalSince(lastRepair) > 600 { lastRepair = Date(); reregister() }
-                mode = .inApp
-            } else {
-                mode = agent.status == .requiresApproval ? .needsApproval : .inApp
-            }
+            checkInstalledAgent(for: model)
         } else {
             // Only a lease on this library counts. The installed agent may be serving a different library.
-            if Self.anotherDispatcherHolds(model.nativeRunner) { stopInApp(); mode = .agent; return }
-            mode = .inApp
+            agentCheck?.cancel()
+            agentCheck = nil
+            use(Self.anotherDispatcherHolds(model.nativeRunner) ? .agent : .inApp, for: model)
         }
+    }
+
+    struct AgentCheck: Sendable {
+        let mode: Mode
+        var problem: String?
+        var repair = false
+    }
+
+    /// Service Management waits synchronously for launchd. Share one off-main check across workspace ticks.
+    @discardableResult func checkInstalledAgent(for model: AppModel,
+        inspect: @escaping @Sendable (NativeRunnerState?, Date) -> AgentCheck = DispatcherHost.inspectAgent
+    ) -> Task<Void, Never> {
+        if let agentCheck { return agentCheck }
+        let runner = model.nativeRunner, lastRepair = lastRepair
+        let check = Task {
+            let result = await Task.detached(priority: .utility) { inspect(runner, lastRepair) }.value
+            guard !Task.isCancelled else { return }
+            problem = result.problem
+            use(result.mode, for: model)
+            if result.repair {
+                self.lastRepair = Date()
+                let failure = await Task.detached(priority: .utility) {
+                    let agent = Self.dispatchAgent
+                    do { try await agent.unregister(); try agent.register(); return nil as String? }
+                    catch { return error.localizedDescription }
+                }.value
+                guard !Task.isCancelled else { return }
+                if let failure { problem = failure }
+            }
+            agentCheck = nil
+        }
+        agentCheck = check
+        return check
+    }
+
+    private nonisolated static var dispatchAgent: SMAppService { SMAppService.agent(plistName: "org.facienda.dispatch.plist") }
+
+    private nonisolated static func inspectAgent(runner: NativeRunnerState?, lastRepair: Date) -> AgentCheck {
+        let agent = dispatchAgent
+        var status = agent.status, problem: String?
+        if status != .enabled {
+            do { try agent.register(); UserDefaults.standard.set(agentStamp, forKey: stampKey) }
+            catch { problem = error.localizedDescription }
+            status = agent.status
+        }
+        guard status == .enabled else {
+            return AgentCheck(mode: status == .requiresApproval ? .needsApproval : .inApp, problem: problem)
+        }
+        // A registered agent still has to be running before the app gives up the queue.
+        let running = anotherDispatcherHolds(runner) || agentRuns
+        let stamp = agentStamp
+        let changed = UserDefaults.standard.string(forKey: stampKey) != stamp
+        if changed { UserDefaults.standard.set(stamp, forKey: stampKey) }
+        return AgentCheck(mode: running ? .agent : .inApp, problem: problem,
+                          repair: changed || (!running && Date().timeIntervalSince(lastRepair) > 600))
+    }
+
+    private func use(_ mode: Mode, for model: AppModel) {
+        self.mode = mode
+        if mode == .agent { stopInApp(); return }
+        let library = model.store.url.standardizedFileURL
         // Until the agent may run, the app delivers while it is open.
         guard inApp?.library != library else { return }
         stopInApp()
@@ -61,27 +103,19 @@ import FaciendaBridge
         })
     }
 
-    private static let stampKey = "dispatchAgentStamp"
+    private nonisolated static let stampKey = "dispatchAgentStamp"
     /// Which agent binary is registered: its size and modification date change with every build.
-    private static var agentStamp: String {
+    private nonisolated static var agentStamp: String {
         let path = Bundle.main.bundleURL.appending(path: "Contents/Helpers/facienda-dispatch").path
         let info = try? FileManager.default.attributesOfItem(atPath: path)
         return "\((info?[.size] as? Int) ?? 0)-\((info?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
-    }
-
-    private func reregister() {
-        let agent = agent
-        Task {
-            do { try await agent.unregister(); try agent.register() }
-            catch { problem = error.localizedDescription }
-        }
     }
 
     /// The agent waits for the user's approval in System Settings › General › Login Items.
     func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
     /// The installed app's agent process is running, whichever build asks.
-    private static var agentRuns: Bool {
+    private nonisolated static var agentRuns: Bool {
         let agentPath = "/Applications/Facienda.app/Contents/Helpers/facienda-dispatch"
         var pids = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 64)
         let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
@@ -93,7 +127,7 @@ import FaciendaBridge
 
     /// Another living dispatcher holds the queue, such as the agent. One that stopped cleanly gave it back, and one
     /// that is gone has its hold taken over, so neither counts.
-    private static func anotherDispatcherHolds(_ runner: NativeRunnerState?) -> Bool {
+    private nonisolated static func anotherDispatcherHolds(_ runner: NativeRunnerState?) -> Bool {
         guard let runner, let holder = runner.leaseHolder, holder != CodexDispatcher.processHolder,
               (runner.leaseUntil ?? .distantPast) > Date() else { return false }
         return !FaciendaStore.holderIsGone(holder)
@@ -102,6 +136,8 @@ import FaciendaBridge
     /// The app is quitting: its dispatcher gives the queue back, so the agent takes it at once instead of waiting
     /// out the lease.
     func stopForQuit() {
+        agentCheck?.cancel()
+        agentCheck = nil
         guard let library = inApp?.library else { return }
         stopInApp()
         try? LibraryHome.open(at: library).endRunnerTurn(runnerId: CodexDispatcher.runnerId, holder: CodexDispatcher.processHolder)

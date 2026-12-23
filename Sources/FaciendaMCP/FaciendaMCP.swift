@@ -12,6 +12,18 @@ import MCP
     }
     static func run() async throws {
         let args = CommandLine.arguments
+        if args.dropFirst().first == "--antigravity-task" {
+            #if DEBUG
+            guard args.count == 3, UUID(uuidString: args[2]) != nil else {
+                throw StoreError.invalid("--antigravity-task takes one development task ID.")
+            }
+            let tools = try AntigravityTaskTools(store: HelperPolicy.open(AntigravityTaskTools.database), taskID: args[2])
+            try await serve(AntigravityTaskTools.tools) { name, arguments in try tools.call(name, arguments: arguments) }
+            return
+            #else
+            throw StoreError.invalid("The Antigravity experiment requires a development build.")
+            #endif
+        }
         let arguments = CommandArguments(args)
         // One mode per command, so a permission rule that allows one command allows nothing else.
         let mode = try HelperPolicy.mode(args)
@@ -50,9 +62,17 @@ import MCP
             print(try await RunnerCommand.run(args: args, store: try await workspace.store()))
             return
         }
+        try await serve(ToolService.listed) { name, arguments in
+            let service = ToolService(store: try await workspace.store())
+            return try await service.callWithMemory(name, arguments: arguments)
+        }
+    }
+
+    private static func serve(_ definitions: [ToolDefinition],
+                              call: @escaping @Sendable (String, JSONValue) async throws -> JSONValue) async throws {
         let server = Server(name: "facienda", version: "0.1.0", capabilities: .init(tools: .init(listChanged: false)))
         await server.withMethodHandler(ListTools.self) { _ in
-            let tools = try ToolService.listed.map { definition in
+            let tools = try definitions.map { definition in
                 return Tool(name: definition.name, description: definition.description,
                      inputSchema: try JSONDecoder().decode(Value.self, from: JSONEncoder().encode(definition.schema)),
                      annotations: .init(readOnlyHint: definition.readOnly, openWorldHint: false))
@@ -61,10 +81,9 @@ import MCP
         }
         await server.withMethodHandler(CallTool.self) { params in
             do {
-                let service = ToolService(store: try await workspace.store())
                 let data = try JSONEncoder().encode(params.arguments ?? [:])
                 let arguments = try JSONDecoder().decode(JSONValue.self, from: data)
-                return .init(content: [.text(text: try await service.callWithMemory(params.name, arguments: arguments).json, annotations: nil, _meta: nil)], isError: false)
+                return .init(content: [.text(text: try await call(params.name, arguments).json, annotations: nil, _meta: nil)], isError: false)
             } catch { return .init(content: [.text(text: error.localizedDescription, annotations: nil, _meta: nil)], isError: true) }
         }
         try await server.start(transport: CompatibleStdioTransport())

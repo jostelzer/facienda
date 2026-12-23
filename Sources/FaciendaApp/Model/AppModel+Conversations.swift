@@ -33,7 +33,8 @@ extension AppModel {
                 try store.saveConversation(taskId: taskID, conversation: conversation, fetchedAt: fetchedAt)
             }.value
             resultErrors[task.id] = nil
-            refresh()
+            snapshotCache = nil
+            refreshSoon()
         } catch is CancellationError { }
         catch { resultErrors[task.id] = "Could not refresh the conversation. " + error.localizedDescription }
     }
@@ -53,7 +54,10 @@ extension AppModel {
             try? await Task.sleep(for: .milliseconds(200))
             guard let self else { return }
             self.claudeReadQueued = false
-            await self.refreshClaudeSessions()
+            guard self.started else { return }
+            // A session may have been linked while its workspace was offscreen.
+            await self.refreshSoon().value
+            if self.started { await self.refreshClaudeSessions() }
         }
     }
     /// News the user already read in the chat's own app is not new here. Codex keeps a read receipt for each chat; the Claude app
@@ -93,9 +97,9 @@ extension AppModel {
             while let read = try? await Task.detached(priority: .utility, operation: { try store.readMissingChatEnds() }).value, read > 0 {
                 batches += 1
                 // The newest chats come first, so the rows in view fill after the first batch; the rest at the end.
-                if batches == 1 { self?.refresh() }
+                if batches == 1 { self?.refreshSoon() }
             }
-            if batches > 1 { self?.refresh() }
+            if batches > 1 { self?.refreshSoon() }
         }
     }
     private static var chatEndsRead = false
@@ -121,13 +125,12 @@ extension AppModel {
                 if let known, known >= modified { return nil }
                 let data = try Data(contentsOf: file)
                 try store.captureUserMessages(MemoryUserMessages.claude(data), threadID: threadId, provider: .claude)
-                let replies = try store.dispatches().filter { $0.taskId == taskID && $0.kind == "reply" }.compactMap(\.message)
+                let replies = try store.dispatches(forTask: taskID).filter { $0.kind == "reply" }.compactMap(\.message)
                 let reading = ClaudeTranscript.reading(from: data, threadId: threadId, fallbackTitle: title, replies: replies)
                 return (reading.conversation, reading.waitingUntil, modified)
             }.value
             resultErrors[task.id] = nil
             guard let (conversation, waitingUntil, modified) = read else { return }
-            try await Task.detached(priority: .userInitiated) { try store.saveConversation(taskId: taskID, conversation: conversation, fetchedAt: Date()) }.value
             // A session about to continue (its model is still being applied) is not finished, nor is one whose ended
             // turn waits on a job it started.
             let settling = claudeSessions[threadId].map { !$0.isSettled } ?? false
@@ -135,12 +138,16 @@ extension AppModel {
             // A turn stopped at a permission prompt is still in progress; the hook's prompt holds until the session writes on.
             let prompt = links(for: task.id).first { $0.threadId == threadId && $0.lastKnownStatus == "waitingOnApproval" }
             let held = running && prompt.map { modified <= ($0.lastActivityAt ?? .distantPast).addingTimeInterval(3) } == true
-            if !held {
-                try store.observe(threadId: threadId, status: running ? "active" : "idle", source: .app, verified: true,
-                                  title: conversation.title == title || conversation.title == "Claude session" ? nil : conversation.title)
-            }
+            try await Task.detached(priority: .userInitiated) {
+                try store.saveConversation(taskId: taskID, conversation: conversation)
+                if !held {
+                    try store.observe(threadId: threadId, status: running ? "active" : "idle", source: .app, verified: true,
+                                      title: conversation.title == title || conversation.title == "Claude session" ? nil : conversation.title)
+                }
+            }.value
             transcriptStamps[threadId] = (modified, running, waitingUntil)
-            refresh()
+            snapshotCache = nil
+            refreshSoon()
         } catch { resultErrors[task.id] = "Could not read the Claude conversation. " + error.localizedDescription }
     }
     /// Spawns a task that tracks a Codex chat. A chat known only by its link takes its title and folder from Codex.
@@ -178,15 +185,14 @@ extension AppModel {
             if loadMore { let ids = Set(threads.map(\.id)); threads += page.data.filter { !ids.contains($0.id) } }
             else { threads = page.data }
             nextCursor = page.nextCursor
-            // One write per chat, which may wait on a helper's write; kept off the main thread.
+            // Save the page together so it wakes the Board once.
             let store = store, listed = page.data
             try await Task.detached(priority: .utility) {
-                for thread in listed {
-                    try store.observe(threadId: thread.id, status: thread.statusLabel, source: .app, verified: false, title: thread.title, preview: thread.preview)
-                }
+                try store.observePolledThreads(listed.map { ($0.id, $0.statusLabel, $0.title, $0.preview) })
             }.value
             await followThreadsElsewhere(page.data)
-            refresh()
+            guard !Task.isCancelled else { return }
+            refreshSoon()
             if let task = selectedTask, destination != .inbox {
                 await loadConversation(for: task)
             }
@@ -273,7 +279,8 @@ extension AppModel {
     /// brought in from Codex or Claude may have none on record.
     func chatModel(for task: FaciendaTask) -> TaskModelChoice? {
         guard let id = task.workerModel, TaskModelChoice.provider(ofModel: id) == agent(for: task) else { return nil }
-        return TaskModelChoice(model: id, effort: task.workerReasoningEffort ?? "high", fast: task.workerServiceTier != nil)
+        return TaskModelChoice(model: id, effort: task.workerReasoningEffort ?? "high", fast: task.workerServiceTier != nil,
+                               ultrafast: task.workerServiceTier == TaskModelChoice.ultrafastTier)
     }
     /// The task's chat carries on with another model or reasoning from its next turn, keeping its conversation.
     /// A model of the other app can't take over a chat, so the task continues in a new one there.

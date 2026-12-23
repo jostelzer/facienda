@@ -17,6 +17,7 @@ extension AppModel {
     }
     func stop() async {
         serviceTask?.cancel(); serviceTask = nil
+        cancelRefresh()
         memoryTask?.cancel(); memoryTask = nil
         deliveryTask?.cancel(); deliveryTask = nil
         indexTask?.cancel(); indexTask = nil
@@ -25,16 +26,7 @@ extension AppModel {
         CFNotificationCenterRemoveObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), nil, nil)
     }
     func runServices() async {
-        // Darwin notifications wake the app after writes from another process. The timer is a fallback.
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, pointer, _, _, _ in
-            guard let pointer else { return }
-            let address = UInt(bitPattern: pointer)
-            Task { @MainActor in
-                guard let pointer = UnsafeRawPointer(bitPattern: address) else { return }
-                let model = Unmanaged<AppModel>.fromOpaque(pointer).takeUnretainedValue()
-                model.refreshSoon()
-            }
-        }, FaciendaStore.changeNotification as CFString, nil, .deliverImmediately)
+        // The window listens for library changes. Claude turn endings still wake each workspace's session watcher.
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, pointer, _, _, _ in
             guard let pointer else { return }
             let address = UInt(bitPattern: pointer)
@@ -54,7 +46,9 @@ extension AppModel {
                     }
                 }
                 await sweep()
-                freeDiskSpace = DiskUsage.available(at: store.workFolder)
+                let folder = store.workFolder
+                freeDiskSpace = await Task.detached(priority: .utility) { DiskUsage.available(at: folder) }.value
+                guard !Task.isCancelled else { return }
                 if let today = Calendar.current.ordinality(of: .day, in: .era, for: Date()), backedUpDay != today {
                     backedUpDay = today
                     let library = store.library
@@ -79,7 +73,7 @@ extension AppModel {
                 }
                 else if codex.reconnectIsDue { await connect() }
                 await markChatsRead()
-                refresh()
+                if !Task.isCancelled { refreshSoon() }
             }
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
         }
@@ -87,7 +81,10 @@ extension AppModel {
     func syncMemory() async {
         guard !demo, !memorySyncing, (try? store.memorySettings().enabled) == true else { return }
         memorySyncing = true
-        defer { memorySyncing = false; refresh() }
+        defer {
+            memorySyncing = false
+            if !Task.isCancelled { refreshSoon() }
+        }
         do {
             memoryError = nil
             if connected {
@@ -114,11 +111,10 @@ extension AppModel {
         do {
             try store.surfaceStaleApprovals()
             let due = try store.claimDue()
-            for task in due where notificationEnabled { try await notify(task, identifier: "followup-\(task.id)") }
+            for task in due where notificationEnabled { try await notify(task.id, identifier: "followup-\(task.id)") }
             // Waits that ended since the last sweep, whichever process noticed first.
             for wait in try store.claimWaitNotices() where wait.state != "cancelled" && notificationEnabled {
-                guard let task = try? store.task(wait.taskId) else { continue }
-                try await notify(task, identifier: "wait-\(task.id)")
+                try await notify(wait.taskId, identifier: "wait-\(wait.taskId)")
             }
         } catch { backgroundFailed(error) }
     }
@@ -129,7 +125,8 @@ extension AppModel {
         if !FaciendaStore.isBusy(error) { self.error = error.localizedDescription }
     }
     /// Shows the task's next step as a notification. A failure is recorded on the task.
-    private func notify(_ task: FaciendaTask, identifier: String) async throws {
+    private func notify(_ taskID: String, identifier: String) async throws {
+        guard let task = try store.taskForNotification(taskID) else { return }
         let content = UNMutableNotificationContent(); content.title = task.displayName; content.body = task.nextAction; content.sound = .default; content.userInfo = ["taskId": task.id]
         do { try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) }
         catch { try store.record(TaskEvent(taskId: task.id, source: .app, kind: "notification.failed", payload: error.localizedDescription)) }

@@ -30,9 +30,9 @@ private func runningTask(_ store: FaciendaStore, chat: String, provider: AgentPr
     #expect(try store.chatModelChangeArrived(after: Date().addingTimeInterval(-60)))
 
     // A second pick before Codex took the first still remembers the model the chat really had.
-    try store.changeChatModel(taskId: task.id, to: TaskModelChoice(model: "gpt-6.2-astra", effort: "high", fast: false))
+    try store.changeChatModel(taskId: task.id, to: TaskModelChoice(model: "gpt-6.3-astra", effort: "high", fast: false))
     let second = try #require(try store.chatModelChanges().first)
-    #expect(try store.chatModelChanges().count == 1 && second.model == "gpt-6.2-astra" && second.previousModel == "gpt-6.2-sol")
+    #expect(try store.chatModelChanges().count == 1 && second.model == "gpt-6.3-astra" && second.previousModel == "gpt-6.2-sol")
 
     // Codex refused it: the task shows the model its chat still runs on.
     try store.finishChatModelChange(second, applied: false, note: "unknown model")
@@ -45,12 +45,12 @@ private func runningTask(_ store: FaciendaStore, chat: String, provider: AgentPr
     let task = try runningTask(store, chat: "shed", provider: .codex, model: "gpt-6.2-sol")
     try store.changeChatModel(taskId: task.id, to: TaskModelChoice(model: "gpt-6-luna", effort: "high", fast: false))
     let first = try #require(try store.chatModelChanges().first)
-    try store.changeChatModel(taskId: task.id, to: TaskModelChoice(model: "gpt-6.2-astra", effort: "high", fast: false))
+    try store.changeChatModel(taskId: task.id, to: TaskModelChoice(model: "gpt-6.3-astra", effort: "high", fast: false))
     // The dispatcher finished the first pick after the second came in: the second stays to be set.
     try store.finishChatModelChange(first, applied: true)
-    #expect(try store.chatModelChanges().map(\.model) == ["gpt-6.2-astra"])
+    #expect(try store.chatModelChanges().map(\.model) == ["gpt-6.3-astra"])
     try store.finishChatModelChange(try #require(try store.chatModelChanges().first), applied: true)
-    #expect(try store.chatModelChanges().isEmpty && store.task(task.id).workerModel == "gpt-6.2-astra")
+    #expect(try store.chatModelChanges().isEmpty && store.task(task.id).workerModel == "gpt-6.3-astra")
 }
 
 @Test func anotherAppsModelCannotTakeOverTheChat() throws {

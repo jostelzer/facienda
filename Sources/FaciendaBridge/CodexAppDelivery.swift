@@ -32,7 +32,14 @@ enum CodexAppDelivery {
         let creator = CodexBridge()
         do {
             try await creator.connect(executable: executable)
-            let response = try await creator.request("thread/start", params: params, timeout: .seconds(60))
+            var response = try await creator.request("thread/start", params: params, timeout: .seconds(60))
+            if let roots = params["runtimeWorkspaceRoots"].array, response["runtimeWorkspaceRoots"].array != roots {
+                // Older servers can ignore the roots. Only hand off a chat confined to the original task folder.
+                guard let folder = roots.first, var local = params.object else { throw BridgeError.unavailable }
+                local["cwd"] = folder
+                local["runtimeWorkspaceRoots"] = nil
+                response = try await creator.request("thread/start", params: .object(local), timeout: .seconds(60))
+            }
             guard let thread = response["thread"]["id"].string else { throw BridgeError.server("Codex did not return the new chat.") }
             _ = try await creator.request("thread/name/set", params: .object(["threadId": .string(thread), "name": .string(title)]))
             if let effort {

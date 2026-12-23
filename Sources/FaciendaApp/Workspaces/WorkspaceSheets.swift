@@ -36,18 +36,16 @@ private struct WorkspaceManagerView: View {
             HStack {
                 Text("Workspaces").font(.system(size: 28, design: .serif))
                 Spacer()
-                Button("Done") { workspaces.sheet = nil }.keyboardShortcut(.cancelAction)
+                Button("Done") { workspaces.cancelSwitch(); workspaces.sheet = nil }.keyboardShortcut(.cancelAction)
             }
             Text("A separate board for each set of tasks, each with a memory of its own.").font(.system(size: 13)).foregroundStyle(Palette.muted)
             TextField("Find a workspace", text: $search).textFieldStyle(.roundedBorder).focused($searchFocused)
-                .onSubmit { if let first = matches.first, workspaces.open(first) { workspaces.sheet = nil } }
+                .onSubmit { if let first = matches.first { open(first) } }
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(matches) { workspace in
                         HStack(spacing: 12) {
-                            Button {
-                                if workspaces.open(workspace) { workspaces.sheet = nil }
-                            } label: {
+                            Button { open(workspace) } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: workspace.id == workspaces.current?.id ? "checkmark.circle.fill" : "square.stack.3d.up")
                                         .foregroundStyle(workspace.id == workspaces.current?.id ? Palette.green : Palette.muted)
@@ -97,6 +95,12 @@ private struct WorkspaceManagerView: View {
             } message: { workspace in
                 Text(WorkspaceSidebar.archiveMessage(workspace, running: workspaces.runningCount(for: workspace)))
             }
+    }
+
+    private func open(_ workspace: Workspace) {
+        Task {
+            if await workspaces.switchTo(workspace), case .manage = workspaces.sheet { workspaces.sheet = nil }
+        }
     }
 }
 

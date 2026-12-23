@@ -226,12 +226,13 @@ struct GroupBoard: View {
                 // The lifted card follows the pointer while its slot stays in the layout and the others make room.
                 if let drag {
                     let group = model.groups.first { $0.id == drag.id }
-                    cardContent(group?.id, name: group?.name ?? Self.looseName, group: group, tasks: lists[group?.id ?? Self.looseKey] ?? [])
+                    cardContent(group?.id, name: group?.name ?? Self.looseName, group: group, tasks: lists[drag.id] ?? [], preview: true)
                         .frame(width: drag.size.width)
                         .shadow(color: .black.opacity(settling ? 0.08 : 0.28), radius: settling ? 4 : 16, y: settling ? 1 : 8)
                         .scaleEffect(settling ? 1 : 1.03)
                         .offset(x: drag.location.x - drag.grab.width, y: drag.location.y - drag.grab.height)
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
                 // The lifted task or planned row follows the pointer; its slot stays open where it will land.
                 if let rowDrag {
@@ -264,13 +265,14 @@ struct GroupBoard: View {
     private func dragCard(_ key: String) -> some Gesture {
         DragGesture(minimumDistance: 5, coordinateSpace: .named(Self.boardSpace))
             .onChanged { value in
+                guard rowDrag == nil, !settling else { return }
                 if drag == nil {
                     guard let frame = cardFrames[key] else { return }
                     renaming = nil
                     livePlaces = places(visibleLists)
                     drag = (key, value.location, CGSize(width: value.startLocation.x - frame.minX, height: value.startLocation.y - frame.minY), frame.size)
                 }
-                guard var current = drag, let now = livePlaces, let previous = now[key] else { return }
+                guard var current = drag, current.id == key, let now = livePlaces, let previous = now[key] else { return }
                 current.location = value.location; drag = current
                 // The landing spot is the column under the lifted card, just above the first card whose middle lies below it.
                 let count = laneCount
@@ -289,7 +291,7 @@ struct GroupBoard: View {
                 if previous.lane != lane { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
             }
             .onEnded { _ in
-                guard let current = drag else { livePlaces = nil; return }
+                guard !settling, let current = drag, current.id == key else { return }
                 guard let slot = cardFrames[current.id] else { finishDrag(current.id); return }
                 // Glide from the pointer into the landing spot, then hand over to the real card.
                 withAnimation(Motion.move) {
@@ -428,7 +430,7 @@ struct GroupBoard: View {
     }
 
     /// `hoverKey` names the card whose rim firms up under the pointer; nil keeps the rim as it is.
-    private func cardContent(_ id: String?, name: String, group: TaskGroup?, tasks: [FaciendaTask], hoverKey: String? = nil) -> some View {
+    private func cardContent(_ id: String?, name: String, group: TaskGroup?, tasks: [FaciendaTask], hoverKey: String? = nil, preview: Bool = false) -> some View {
         // Tasks planned and not started follow the group's tasks. They are never new, so New and a search leave them out.
         let planned = group.map { arrangedPlanned(visiblePlannedLines(in: $0.id), in: $0.id) } ?? []
         let resting = isResting(group, tasks: tasks)
@@ -442,7 +444,7 @@ struct GroupBoard: View {
             if !banner { titleRow(id, name: name, group: group, resting: resting, fold: fold, banner: false).padding(.bottom, shut ? 0 : 6) }
             // Folded, the card is its title alone; what it holds shows as counts in the title.
             if !shut {
-                VStack(alignment: .leading, spacing: 0) { cardRows(id, group: group, tasks: tasks, planned: planned) }
+                VStack(alignment: .leading, spacing: 0) { cardRows(id, tasks: tasks, planned: planned, preview: preview) }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     // The rows keep their clicks out to the card's edges and its foot, so a near miss on a row never folds the card.
                     .padding(.horizontal, Self.cardInset).padding(.bottom, 8).contentShape(Rectangle()).onTapGesture {}
@@ -451,6 +453,8 @@ struct GroupBoard: View {
         }
         // A folded card is one 44 pt band: the cover's own, or the title row's with even padding.
         .padding(.horizontal, Self.cardInset).padding(.top, shut && !banner ? 11 : 12).padding(.bottom, shut ? (banner ? 0 : 11) : Self.slipInset - Self.tileSpace)
+        // The drag overlay offers the whole board's height. Size the card to its rows at the offered width.
+        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(resting ? Color.clear : Palette.card, in: RoundedRectangle(cornerRadius: 12))
         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -458,11 +462,13 @@ struct GroupBoard: View {
     }
 
     /// The card's tasks and planned lines, below its title.
-    @ViewBuilder private func cardRows(_ id: String?, group: TaskGroup?, tasks: [FaciendaTask], planned: [PlanLine]) -> some View {
+    @ViewBuilder private func cardRows(_ id: String?, tasks: [FaciendaTask], planned: [PlanLine], preview: Bool) -> some View {
         let dated = isSorted(id ?? Self.looseKey)
         ForEach(entries(tasks, dated: dated)) { entry in
             if let band = entry.band {
                 DayCaption(band: band, first: entry.index == 0).transition(.opacity)
+            } else if let task = entry.task, preview {
+                rowFace(task, aged: dated)
             } else if let task = entry.task {
                 // The dragged task's own slot stays open where it will land.
                 let lifted = rowDrag?.planned == false && rowDrag?.id == task.id
@@ -471,13 +477,17 @@ struct GroupBoard: View {
                     .background { if lifted { RoundedRectangle(cornerRadius: 8).fill(Palette.ink.opacity(0.04)).padding(.horizontal, -(Self.cardInset - Self.slipInset)).padding(.vertical, Self.tileSpace) } }
             }
         }
-        ForEach(Array(planned.enumerated()), id: \.element.id) { index, line in
-            // A planned row moves like a task: its slot stays open where it will land.
-            let lifted = rowDrag?.planned == true && rowDrag?.id == line.id
-            PlannedRow(model: model, line: line, hover: hover, carrying: rowDrag != nil)
-                .opacity(lifted ? 0 : 1)
-                .background { if lifted { RoundedRectangle(cornerRadius: 8).fill(Palette.ink.opacity(0.04)).padding(.horizontal, -(Self.cardInset - Self.slipInset)).padding(.vertical, Self.tileSpace) } }
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.boardSpace)) } action: { rowFrames.rows[Self.plannedKey(line.id)] = $0 }
+        ForEach(planned) { line in
+            if preview {
+                PlannedRow(model: model, line: line, hover: hover, carrying: true)
+            } else {
+                // A planned row moves like a task: its slot stays open where it will land.
+                let lifted = rowDrag?.planned == true && rowDrag?.id == line.id
+                PlannedRow(model: model, line: line, hover: hover, carrying: rowDrag != nil)
+                    .opacity(lifted ? 0 : 1)
+                    .background { if lifted { RoundedRectangle(cornerRadius: 8).fill(Palette.ink.opacity(0.04)).padding(.horizontal, -(Self.cardInset - Self.slipInset)).padding(.vertical, Self.tileSpace) } }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.boardSpace)) } action: { rowFrames.rows[Self.plannedKey(line.id)] = $0 }
+            }
         }
     }
 
@@ -568,17 +578,18 @@ struct GroupBoard: View {
             .onChanged { value in
                 if rowDrag == nil {
                     // Only a row starts a row's drag; a card's header and the rest of the board leave it be.
-                    // Rows filtered out keep their last frame, so only the ones on screen count.
+                    // Hidden rows keep their last frame. Only look inside open cards under the grab.
                     guard drag == nil else { return }
                     let keys = shownKeys(shown), start = value.startLocation
+                    let candidates = keys.filter { !isFolded($0) && cardFrames[$0]?.contains(start) == true }
                     func lift(_ id: String, _ frame: CGRect, planned: Bool) -> RowDrag {
                         RowDrag(id: id, location: value.location, grab: CGSize(width: start.x - frame.minX, height: start.y - frame.minY), size: frame.size, planned: planned)
                     }
-                    if let task = keys.lazy.compactMap({ shown[$0] }).joined().first(where: { rowFrames.rows[$0.id]?.contains(start) == true }),
+                    if let task = candidates.lazy.compactMap({ shown[$0] }).joined().first(where: { rowFrames.rows[$0.id]?.contains(start) == true }),
                        let frame = rowFrames.rows[task.id] {
                         liveRows = Dictionary(uniqueKeysWithValues: keys.filter { $0 != Self.newKey }.map { ($0, shown[$0]?.map(\.id) ?? []) })
                         rowDrag = lift(task.id, frame, planned: false)
-                    } else if let line = keys.lazy.flatMap({ visiblePlannedLines(in: $0) }).first(where: { rowFrames.rows[Self.plannedKey($0.id)]?.contains(start) == true }),
+                    } else if let line = candidates.lazy.flatMap({ visiblePlannedLines(in: $0) }).first(where: { rowFrames.rows[Self.plannedKey($0.id)]?.contains(start) == true }),
                               let frame = rowFrames.rows[Self.plannedKey(line.id)] {
                         livePlanned = Dictionary(uniqueKeysWithValues: model.groups.filter { keys.contains($0.id) }.map { ($0.id, visiblePlannedLines(in: $0.id).map(\.id)) })
                         rowDrag = lift(line.id, frame, planned: true)

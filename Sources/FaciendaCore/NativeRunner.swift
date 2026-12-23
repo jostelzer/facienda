@@ -74,7 +74,7 @@ extension FaciendaStore {
         try write { db in
             guard var task = try FaciendaTask.fetchOne(db, key: taskId) else { throw StoreError.notFound }
             try TaskEvent(taskId: taskId, source: .mcp, kind: "codex.result", payload: text, verified: false).insert(db)
-            if task.state == .running, try !Self.claudeTurnRuns(db, taskId: taskId) {
+            if task.state == .running, try !Self.trackedTurnRuns(db, taskId: taskId) {
                 task.state = try stateAfterTurn(db, taskId: taskId); task.revision += 1; task.updatedAt = Date()
                 try task.update(db)
                 try settleWaits(db, now: Date())
@@ -198,6 +198,40 @@ extension FaciendaStore {
 
     public func dispatches() throws -> [NativeDispatch] {
         try db.read { try NativeDispatch.fetchAll($0, sql: "SELECT * FROM dispatches ORDER BY requestedAt") }
+    }
+
+    /// The board needs delivery history only for tasks in its workspace.
+    public func dispatches(inWorkspace workspaceID: String) throws -> [NativeDispatch] {
+        try db.read { db in
+            try NativeDispatch.fetchAll(db, sql: """
+                SELECT d.* FROM dispatches d JOIN tasks t ON t.id = d.taskId
+                WHERE t.workspaceId = ? ORDER BY d.requestedAt
+                """, arguments: [workspaceID])
+        }
+    }
+
+    public func dispatches(forTask taskID: String) throws -> [NativeDispatch] {
+        try db.read { db in
+            try NativeDispatch.fetchAll(db, sql: "SELECT * FROM dispatches WHERE taskId = ? ORDER BY requestedAt", arguments: [taskID])
+        }
+    }
+
+    /// Claude's runner serves the whole library, including workspaces that have not been opened in the app.
+    public func queuedClaudeStarts() throws -> [NativeDispatch] {
+        try db.read { db in
+            try NativeDispatch.fetchAll(db, sql: """
+                SELECT d.* FROM dispatches d JOIN tasks t ON t.id = d.taskId
+                LEFT JOIN workspaces w ON w.id = t.workspaceId
+                WHERE d.state = 'queued' AND d.provider = 'claude' AND d.threadId IS NULL
+                  AND (d.kind = 'start' OR d.kind IS NULL) AND t.state NOT IN ('done', 'dropped')
+                  AND (t.workspaceId IS NULL OR w.id IS NOT NULL AND w.removedAt IS NULL)
+                ORDER BY d.requestedAt
+                """)
+        }
+    }
+
+    public func dispatch(_ id: String) throws -> NativeDispatch? {
+        try db.read { try NativeDispatch.fetchOne($0, key: id) }
     }
 
     /// Whether a chat already took a delivery for this task, so it holds Facienda's instructions and a reply there needs only the user's words.

@@ -40,6 +40,8 @@ import FaciendaCore
     /// Board work on no goal yet that seems to belong to a line or a subgoal. Only shown; the user keeps it or not.
     private(set) var guesses: [GoalGuess] = []
     @ObservationIgnored private var guessedAt = Date.distantPast
+    @ObservationIgnored private var guessRevision = 0
+    @ObservationIgnored private(set) var guessTask: Task<Void, Never>?
     @ObservationIgnored private var suggesting: Task<Void, Never>?
     @ObservationIgnored private var boarding: Task<Void, Never>?
     /// The line the bar is taking detail for. Return there starts a task toward it.
@@ -49,6 +51,8 @@ import FaciendaCore
     private(set) var today = UserDefaults.standard.bool(forKey: GoalsModel.todayKey)
     /// The lines on today's list that serve no goal.
     private(set) var todayLines: [TodayLine] = []
+    /// The tasks those lines hold.
+    private(set) var todayWork: [TodayWork] = []
     /// The day whose morning has already been cleared of what was done before it.
     @ObservationIgnored private var cleared: Date?
     private static let todayKey = "goalsToday"
@@ -87,6 +91,8 @@ import FaciendaCore
         var lineID: String
         var text: String
         var place: BarPlace
+        /// A line of today's list with no goal, which holds the task itself.
+        var loose = false
     }
 
     /// A line of a subgoal with the work it holds.
@@ -115,16 +121,31 @@ import FaciendaCore
         var minigoals: [Entry] { open + done }
     }
 
-    /// One row of today's list: a minigoal picked on the map, or a line that serves no goal.
+    /// One row of today's list: a minigoal picked on the map or written here under its subgoal, or a line that serves
+    /// no goal.
     struct TodayRow: Identifiable, Equatable {
         var id: String
         var text: String
         /// The minigoal on the map; nil for a line with no goal.
         var entry: Entry?
+        /// The subgoal the minigoal sits under, which its row names.
+        var subgoal: Goal?
+        /// The tasks a line with no goal holds. A minigoal's are its entry's work.
+        var held: [TodayWork] = []
         var isTicked: Bool
-        var isDone: Bool { isTicked || entry?.isDone == true }
+        var tasks: [HeldTask] {
+            entry.map { $0.work.compactMap { item in item.task.map { HeldTask(task: $0, isNew: item.isNew) } } } ?? held.map { HeldTask(task: $0.task, isNew: $0.isNew) }
+        }
+        var isDone: Bool { isTicked || entry?.isDone == true || (!held.isEmpty && held.allSatisfy { !$0.task.state.isOpen }) }
         /// Work toward it came back and has not been looked at.
-        var isNew: Bool { entry?.work.contains(where: \.isNew) ?? false }
+        var isNew: Bool { tasks.contains(where: \.isNew) }
+    }
+
+    /// A task under a row of today's list.
+    struct HeldTask: Identifiable, Equatable {
+        var task: FaciendaTask
+        var isNew: Bool
+        var id: String { task.id }
     }
 
     /// The rows under one heading of today's list: a goal's, or those with no goal.
@@ -152,21 +173,43 @@ import FaciendaCore
             let day = Calendar.current.startOfDay(for: Date())
             if cleared != day { try library.clearToday(before: day); cleared = day }
             let goals = try library.goals(), items = try library.goalItems(), groups = try library.groups(), own = try library.todayLines()
+            let held = try library.todayWork()
             if own != todayLines { todayLines = own }
+            if held != todayWork { todayWork = held }
             if goals != self.goals { self.goals = goals }
             if items != self.items { self.items = items }
             if groups != self.groups { self.groups = groups }
             prune()
-            // Guessing reads the words of every recent task, so it runs on opening, after a change, and now and then.
-            if Date().timeIntervalSince(guessedAt) >= Self.guessEvery {
-                guessedAt = Date()
-                let guesses = try library.goalGuesses()
-                if guesses != self.guesses { self.guesses = guesses }
-            }
         } catch { workspaces?.error = error.localizedDescription }
+        refreshGuesses(in: library)
         keepBoards()
         suggest()
         paintMissingCovers()
+    }
+
+    /// Matching can read hundreds of tasks. Show the map using the last matches while the new ones are worked out.
+    private func refreshGuesses(in library: FaciendaStore) {
+        guard guessTask == nil, Date().timeIntervalSince(guessedAt) >= Self.guessEvery else { return }
+        guessedAt = Date()
+        let revision = guessRevision
+        guessTask = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { try library.goalGuesses() }.result
+            guard let self else { return }
+            guessTask = nil
+            guard workspaces?.library?.url == library.url else { return }
+            guard guessRevision == revision else { refreshGuesses(in: library); return }
+            switch result {
+            case .success(let found):
+                if found != guesses { guesses = found }
+            case .failure(let error):
+                if !FaciendaStore.isBusy(error) { workspaces?.error = error.localizedDescription }
+            }
+        }
+    }
+
+    private func invalidateGuesses() {
+        guessedAt = .distantPast
+        guessRevision += 1
     }
 
     /// Each workspace the work lives in keeps its board ready, as one the bar sends work to does. A board takes a while
@@ -216,7 +259,6 @@ import FaciendaCore
     private static let guessEvery: TimeInterval = 20
 
     func open() {
-        guessedAt = .distantPast
         load()
         workspaces?.feed.close()
         cameFrom = nil
@@ -237,9 +279,7 @@ import FaciendaCore
     /// and the row lights on its card. A planned line with only a suggested place lands on that group's card.
     func land(_ item: GoalItem, from frame: CGRect, subgoal: Goal) {
         guard let workspaces, let target = item.task?.workspaceId ?? place(of: item)?.place.workspaceID else { return }
-        if let home = workspaces.workspaces.first(where: { $0.id == target }), home.id != workspaces.current?.id {
-            guard workspaces.open(home) else { return }
-        }
+        guard workspaces.bringForward(target) else { return }
         if let model = workspaces.model {
             UserDefaults.standard.set("board", forKey: "dashboardMode")
             model.search = ""; model.destination = .dashboard
@@ -314,18 +354,22 @@ import FaciendaCore
     func hangs(_ subgoalID: String) -> Bool { today ? !foldedToday.contains(subgoalID) : opened.contains(subgoalID) }
     /// Whether a goal's subgoals are out on its orbit: unfolded by hand, or while Today is open, unless folded there.
     func spreads(_ goalID: String) -> Bool { today ? !foldedToday.contains(goalID) : unfolded.contains(goalID) }
-    /// Today's list: what was picked, under the goal it serves, goals in the map's order and rows in the order they
-    /// were picked, done ones at the foot while Reached is on. Lines with no goal come last; their heading always shows,
-    /// since that is where they are written.
+    /// Today's list. Lines with no goal come first, right under the line they are written on, in the order written.
+    /// Then what serves a goal, goals and their subgoals in the map's order, so a subgoal's rows sit together, each in
+    /// the order it came onto the list. Done ones go to the foot of their goal while Reached is on.
     var todaySections: [TodaySection] {
         func sunk(_ rows: [TodayRow]) -> [TodayRow] { rows.filter { !$0.isDone } + (showReached ? rows.filter(\.isDone) : []) }
-        var sections = openGoals.compactMap { goal -> TodaySection? in
-            let picked = subgoals(of: goal.id).flatMap { entries(of: $0.id) }.filter { $0.isMinigoal && $0.isPicked }
-                .sorted { ($0.line.line.pickedAt ?? .distantPast) < ($1.line.line.pickedAt ?? .distantPast) }
-            return picked.isEmpty ? nil : TodaySection(goal: goal, rows: sunk(picked.map { TodayRow(id: $0.id, text: $0.line.line.text, entry: $0, isTicked: $0.isTicked) }))
+        let work = Dictionary(grouping: todayWork, by: \.lineId)
+        let loose = sunk(todayLines.map { TodayRow(id: $0.id, text: $0.text, entry: nil, held: work[$0.id] ?? [], isTicked: $0.tickedAt != nil) })
+        let placed = openGoals.compactMap { goal -> TodaySection? in
+            let rows = subgoals(of: goal.id).flatMap { sub in
+                entries(of: sub.id).filter { $0.isMinigoal && $0.isPicked }
+                    .sorted { ($0.line.line.pickedAt ?? .distantPast) < ($1.line.line.pickedAt ?? .distantPast) }
+                    .map { TodayRow(id: $0.id, text: $0.line.line.text, entry: $0, subgoal: sub, isTicked: $0.isTicked) }
+            }
+            return rows.isEmpty ? nil : TodaySection(goal: goal, rows: sunk(rows))
         }
-        sections.append(TodaySection(goal: nil, rows: sunk(todayLines.map { TodayRow(id: $0.id, text: $0.text, entry: nil, isTicked: $0.tickedAt != nil) })))
-        return sections
+        return (loose.isEmpty ? [] : [TodaySection(goal: nil, rows: loose)]) + placed
     }
     /// Board work that seems to belong under a line, or to a subgoal without fitting any of its lines.
     func guesses(line id: String) -> [GoalGuess] { guesses.filter { $0.lineId == id } }
@@ -474,7 +518,7 @@ import FaciendaCore
         guard let library = workspaces?.library else { return }
         do { try body(library) } catch { workspaces?.error = error.localizedDescription }
         // What was linked, written or removed changes what is left to guess. Picking and ticking do not.
-        if guessAgain { guessedAt = .distantPast }
+        if guessAgain { invalidateGuesses() }
         load()
     }
 
@@ -550,8 +594,60 @@ import FaciendaCore
     func takeOff(_ row: TodayRow) {
         change(guessAgain: false) { if row.entry != nil { try $0.setGoalLinePicked(row.id, false) } else { try $0.deleteTodayLine(row.id) } }
     }
-    /// Writes a line that serves no goal onto today's list.
-    func addToday(_ text: String) { change(guessAgain: false) { try $0.addTodayLine(text) } }
+    /// Writes lines onto today's list: under a subgoal, where each is a minigoal picked at once, or with no goal.
+    func writeToday(_ texts: [String], under subgoalID: String?) {
+        change(guessAgain: subgoalID != nil) {
+            for text in texts {
+                if let subgoalID { try $0.addGoalLine(text, to: subgoalID, picked: true) } else { try $0.addTodayLine(text) }
+            }
+        }
+    }
+    /// Puts rows of today's list under a subgoal. A line with no goal becomes a minigoal there; a minigoal moves over
+    /// with its work. All of them stay on the list.
+    func place(_ rows: [TodayRow], under subgoalID: String) {
+        change {
+            for row in rows {
+                if let entry = row.entry {
+                    if entry.line.line.subgoalId != subgoalID { try $0.moveGoalLine(row.id, to: subgoalID, at: .max) }
+                } else { try $0.placeTodayLine(row.id, in: subgoalID) }
+            }
+        }
+    }
+    func todayRow(_ id: String) -> TodayRow? { todaySections.lazy.flatMap(\.rows).first { $0.id == id } }
+    /// Lets a row hold a task that is on the board already.
+    func hold(task id: String, under row: TodayRow) {
+        change { if row.entry != nil { try $0.serve(taskId: id, lineId: row.id) } else { try $0.serve(taskId: id, todayLineId: row.id) } }
+    }
+    /// Lets a task go from its row. It stays where it lives.
+    func letGo(task id: String, from row: TodayRow) {
+        change { if row.entry != nil { try $0.serve(taskId: id, subgoalId: nil) } else { try $0.unserveToday(taskId: id) } }
+    }
+    /// Open board work a row could hold, newest first: all of it, or what matches the words typed.
+    func openWork(matching text: String, limit: Int = 40) -> [FaciendaTask] {
+        guard let library = workspaces?.library else { return [] }
+        let live = Set(workspaces?.workspaces.map(\.id) ?? [])
+        let found = (try? library.tasks(search: text)) ?? []
+        return Array(found.lazy.filter { $0.state.isOpen && ($0.workspaceId.map(live.contains) ?? false) }.prefix(limit))
+    }
+    /// Puts a line with no goal in the bar, to start a task it then holds.
+    func detail(loose row: TodayRow, at place: BarPlace) {
+        guard row.entry == nil else { return }
+        aim = Aim(lineID: row.id, text: row.text, place: place, loose: true)
+        workspaces?.model?.omnibarFocusRequest += 1
+    }
+    /// Turns to the board on a task from today's list, the board growing out of its glyph.
+    func land(_ task: FaciendaTask, from frame: CGRect, subgoal: Goal?) {
+        guard let workspaces, let target = task.workspaceId else { return }
+        guard workspaces.bringForward(target) else { return }
+        if let model = workspaces.model {
+            UserDefaults.standard.set("board", forKey: "dashboardMode")
+            model.search = ""; model.destination = .dashboard
+            model.boardLandRequest = task.id
+        }
+        settle(origin: frame)
+        cameFrom = subgoal
+        DispatchQueue.main.async { self.isOpen = false }
+    }
 
     /// Where a planned line will start, or nil to have it suggested again.
     func setPlace(_ item: GoalItem, to place: BarPlace?) {
@@ -579,6 +675,7 @@ import FaciendaCore
     /// Starts work toward the minigoal the bar held, with what was added there; with nothing added, the task is named
     /// like the minigoal. Either way the minigoal stays as written and holds the new task.
     func start(toward aim: Aim, detail: String, files: [URL], choice: TaskModelChoice?) async -> Bool {
+        if aim.loose { return await start(looseToward: aim, detail: detail, files: files, choice: choice) }
         guard let item = items.first(where: { $0.line.id == aim.lineID }), item.task == nil, !launching.contains(aim.lineID),
               let sub = goal(item.line.subgoalId) else { return false }
         guard let model = workspaces?.model(for: aim.place.workspaceID) else {
@@ -596,7 +693,7 @@ import FaciendaCore
             if let row = model.planLines.first(where: { $0.id == id && $0.launchedTaskId == nil && $0.groupId == aim.place.groupID }) {
                 let started = await model.launchPlanLine(row, text: aim.text)
                 if !started, let error = model.error { workspaces?.error = error; model.error = nil }
-                guessedAt = .distantPast
+                invalidateGuesses()
                 load()
                 return started
             }
@@ -612,15 +709,41 @@ import FaciendaCore
         return true
     }
 
+    /// The same for a line with no goal: the task is named like the line and the line holds it.
+    private func start(looseToward aim: Aim, detail: String, files: [URL], choice: TaskModelChoice?) async -> Bool {
+        guard todayLines.contains(where: { $0.id == aim.lineID }), !launching.contains(aim.lineID) else { return false }
+        guard let model = workspaces?.model(for: aim.place.workspaceID) else {
+            workspaces?.error = "That workspace can't start tasks right now."
+            return false
+        }
+        let words = detail.isEmpty ? aim.text : aim.text + "\n\n" + detail
+        launching.insert(aim.lineID)
+        defer { launching.remove(aim.lineID) }
+        while model.capturing || model.dispatching { try? await Task.sleep(for: .milliseconds(150)) }
+        guard await model.capture(title: words, intention: "", area: "Personal", date: Date(), startNow: true, attachments: files,
+                                  groupID: aim.place.groupID, reveal: false, model: choice, nextAction: words), let made = model.lastCaptured else {
+            if let error = model.error { workspaces?.error = error; model.error = nil }
+            return false
+        }
+        change { try $0.serve(taskId: made, todayLineId: aim.lineID) }
+        return true
+    }
+
     /// Board work Facienda found for a line or a subgoal becomes that line's, or the subgoal's.
     func keep(_ guess: GoalGuess) {
         change {
             if let line = guess.lineId { try $0.serve(taskId: guess.task.id, lineId: line) }
             else { try $0.serve(taskId: guess.task.id, subgoalId: guess.subgoalId) }
+            guesses.removeAll { $0.task.id == guess.task.id }
         }
     }
     /// Not for this line or subgoal: it is not offered there again.
-    func dismiss(_ guess: GoalGuess) { change { try $0.dismissGoalGuess(taskId: guess.task.id, targetId: guess.targetId) } }
+    func dismiss(_ guess: GoalGuess) {
+        change {
+            try $0.dismissGoalGuess(taskId: guess.task.id, targetId: guess.targetId)
+            guesses.removeAll { $0.task.id == guess.task.id && $0.targetId == guess.targetId }
+        }
+    }
 
     /// Lets a task stop serving its subgoal. It stays where it lives.
     func unserve(_ item: GoalItem) { change { try $0.deleteGoalLine(item.line.id) } }
@@ -636,9 +759,7 @@ import FaciendaCore
     func show(_ task: FaciendaTask) {
         guard let workspaces else { return }
         close()
-        if let home = workspaces.workspaces.first(where: { $0.id == task.workspaceId }), home.id != workspaces.current?.id {
-            guard workspaces.open(home) else { return }
-        }
+        guard workspaces.bringForward(task.workspaceId) else { return }
         guard let model = workspaces.model else { return }
         UserDefaults.standard.set("board", forKey: "dashboardMode")
         model.search = ""; model.destination = .dashboard

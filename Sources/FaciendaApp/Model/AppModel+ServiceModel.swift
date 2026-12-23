@@ -21,7 +21,10 @@ extension AppModel {
     }
     /// Reads the library's choice; a library that never chose uses what setup would recommend.
     func loadServiceModel() {
-        serviceModel = (try? store.serviceModel()) ?? recommendedServiceModel
+        applyServiceModel(try? store.serviceModel())
+    }
+    func applyServiceModel(_ saved: ServiceModelChoice?) {
+        serviceModel = saved ?? recommendedServiceModel
         ServiceModelChoice.current = serviceModel
     }
 }

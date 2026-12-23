@@ -69,6 +69,16 @@ public struct TodayLine: Codable, FetchableRecord, PersistableRecord, Identifiab
     public var updatedAt: Date
 }
 
+/// A task held by a line with no goal on today's list, as a minigoal holds the work toward it.
+public struct TodayWork: Equatable, Sendable, Identifiable {
+    public var lineId: String
+    public var task: FaciendaTask
+    public var groupName: String?
+    public var mark: TaskReadMark
+    public var id: String { task.id }
+    public var isNew: Bool { [.needsMe, .waiting, .scheduled, .inbox].contains(task.state) && mark.isNew }
+}
+
 /// A subgoal's line with the task it became, if any, and where that task lives.
 public struct GoalItem: Equatable, Sendable, Identifiable {
     public var line: GoalLine
@@ -232,6 +242,18 @@ extension FaciendaStore {
             );
             """)
         }
+        migrator.registerMigration("goal_today_work") { db in
+            // A line with no goal can hold tasks too, so an errand written in the morning can be started or tied to
+            // board work before it has a goal, or without ever getting one. A task is held in one place only.
+            try db.execute(sql: """
+            CREATE TABLE todayLineTasks (
+              lineId TEXT NOT NULL REFERENCES todayLines(id) ON DELETE CASCADE,
+              taskId TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+              createdAt DATETIME NOT NULL
+            );
+            CREATE INDEX today_line_tasks_line ON todayLineTasks(lineId);
+            """)
+        }
     }
 
     public static let goalTextLimit = 300
@@ -349,11 +371,13 @@ extension FaciendaStore {
     public func goalLine(_ id: String) throws -> GoalLine? { try db.read { try GoalLine.fetchOne($0, key: id) } }
 
     /// Adds a planned line to a subgoal, right after `afterId` or at the end.
-    @discardableResult public func addGoalLine(_ text: String, to subgoalId: String, after afterId: String? = nil, now: Date = Date()) throws -> GoalLine {
+    /// Written on today's list, it is `picked` for the day at once.
+    @discardableResult public func addGoalLine(_ text: String, to subgoalId: String, after afterId: String? = nil, picked: Bool = false, now: Date = Date()) throws -> GoalLine {
         let text = try Self.lineText(text)
         return try write { db in
             try Self.requireSubgoal(db, subgoalId)
-            return try Self.insertLine(db, GoalLine(id: UUID().uuidString, subgoalId: subgoalId, position: 0, text: text, taskId: nil, createdAt: now, updatedAt: now), after: afterId)
+            return try Self.insertLine(db, GoalLine(id: UUID().uuidString, subgoalId: subgoalId, position: 0, text: text, taskId: nil, createdAt: now, updatedAt: now,
+                                                    pickedAt: picked ? now : nil), after: afterId)
         }
     }
 
@@ -443,6 +467,7 @@ extension FaciendaStore {
             // The task is this line now, not work under another.
             try db.execute(sql: "DELETE FROM goalLines WHERE taskId = ? AND parentLineId IS NOT NULL", arguments: [taskId])
             try db.execute(sql: "UPDATE goalLines SET taskId = NULL WHERE taskId = ?", arguments: [taskId])
+            try db.execute(sql: "DELETE FROM todayLineTasks WHERE taskId = ?", arguments: [taskId])
             line.taskId = taskId; line.updatedAt = now
             try line.update(db)
             // Started some other way than from its planned row, the row now shows the same task.
@@ -461,6 +486,7 @@ extension FaciendaStore {
                 if old.subgoalId == subgoalId, old.parentLineId == nil { return }
                 try Self.removeLine(db, old)
             }
+            try db.execute(sql: "DELETE FROM todayLineTasks WHERE taskId = ?", arguments: [taskId])
             guard let subgoalId else { return }
             try Self.requireSubgoal(db, subgoalId)
             _ = try Self.insertLine(db, GoalLine(id: UUID().uuidString, subgoalId: subgoalId, position: 0, text: String(task.displayName.prefix(Self.planLineLimit)),
@@ -480,6 +506,7 @@ extension FaciendaStore {
                 if old.parentLineId == lineId { return }
                 try Self.removeLine(db, old)
             }
+            try db.execute(sql: "DELETE FROM todayLineTasks WHERE taskId = ?", arguments: [taskId])
             let position = try Int.fetchOne(db, sql: "SELECT coalesce(max(position), -1) + 1 FROM goalLines WHERE parentLineId = ?", arguments: [lineId]) ?? 0
             try GoalLine(id: UUID().uuidString, subgoalId: line.subgoalId, position: position, text: String(task.displayName.prefix(Self.planLineLimit)),
                          taskId: taskId, createdAt: now, updatedAt: now, parentLineId: lineId).insert(db)
@@ -545,6 +572,59 @@ extension FaciendaStore {
         }
     }
 
+    /// The tasks held by today's lines with no goal, in the order they were given. A task let go is no longer shown.
+    public func todayWork() throws -> [TodayWork] {
+        try db.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT t.*, w.lineId AS heldByLine, g.name AS memberGroupName FROM todayLineTasks w JOIN tasks t ON t.id = w.taskId
+                LEFT JOIN taskGroupMembers m ON m.taskId = t.id LEFT JOIN taskGroups g ON g.id = m.groupId
+                WHERE t.state != 'dropped' ORDER BY w.createdAt, w.rowid
+                """).map { row in
+                TodayWork(lineId: row["heldByLine"], task: try FaciendaTask(row: row), groupName: row["memberGroupName"],
+                          mark: TaskReadMark(finishedAt: row["finishedAt"], seenAt: row["seenAt"]))
+            }
+        }
+    }
+
+    /// Lets a line with no goal hold a task, in place of any line or subgoal the task served.
+    public func serve(taskId: String, todayLineId: String, now: Date = Date()) throws {
+        try write { db in
+            guard let task = try FaciendaTask.fetchOne(db, key: taskId), try TodayLine.fetchOne(db, key: todayLineId) != nil else { throw StoreError.notFound }
+            if let workspaceID, task.workspaceId != workspaceID { throw StoreError.notFound }
+            if let old = try GoalLine.fetchOne(db, sql: "SELECT * FROM goalLines WHERE taskId = ?", arguments: [taskId]) { try Self.removeLine(db, old) }
+            try db.execute(sql: "INSERT OR REPLACE INTO todayLineTasks (lineId, taskId, createdAt) VALUES (?, ?, ?)", arguments: [todayLineId, taskId, now])
+        }
+    }
+
+    /// The line with no goal that holds a task, if one does.
+    public func servedTodayLine(taskId: String) throws -> String? {
+        try db.read { db in try String.fetchOne(db, sql: "SELECT lineId FROM todayLineTasks WHERE taskId = ?", arguments: [taskId]) }
+    }
+
+    /// Lets a task go from the line with no goal that held it. The task stays where it lives.
+    public func unserveToday(taskId: String) throws {
+        try write { db in try db.execute(sql: "DELETE FROM todayLineTasks WHERE taskId = ?", arguments: [taskId]) }
+    }
+
+    /// Gives a line with no goal its subgoal: it becomes a minigoal there, still on today's list, ticked if it was, and
+    /// holding the tasks it held.
+    @discardableResult public func placeTodayLine(_ id: String, in subgoalId: String, now: Date = Date()) throws -> GoalLine {
+        try write { db in
+            guard let loose = try TodayLine.fetchOne(db, key: id) else { throw StoreError.notFound }
+            try Self.requireSubgoal(db, subgoalId)
+            let line = try Self.insertLine(db, GoalLine(id: UUID().uuidString, subgoalId: subgoalId, position: 0, text: loose.text, taskId: nil,
+                                                        createdAt: loose.createdAt, updatedAt: now, pickedAt: now, tickedAt: loose.tickedAt), after: nil)
+            let held = try String.fetchAll(db, sql: "SELECT taskId FROM todayLineTasks WHERE lineId = ? ORDER BY createdAt, rowid", arguments: [id])
+            for (position, taskId) in held.enumerated() {
+                guard let task = try FaciendaTask.fetchOne(db, key: taskId) else { continue }
+                try GoalLine(id: UUID().uuidString, subgoalId: subgoalId, position: position, text: String(task.displayName.prefix(Self.planLineLimit)),
+                             taskId: taskId, createdAt: now, updatedAt: now, parentLineId: line.id).insert(db)
+            }
+            try loose.delete(db)
+            return line
+        }
+    }
+
     /// Takes a line with no goal off today's list. It lives nowhere else, so it is gone.
     public func deleteTodayLine(_ id: String) throws {
         try write { db in guard try TodayLine.deleteOne(db, key: id) else { throw StoreError.notFound } }
@@ -555,6 +635,13 @@ extension FaciendaStore {
     public func clearToday(before day: Date) throws {
         try write { db in
             try db.execute(sql: "DELETE FROM todayLines WHERE tickedAt < ?", arguments: [day])
+            // A line with no goal whose tasks were all finished before the day began is done as well.
+            try db.execute(sql: """
+                DELETE FROM todayLines WHERE tickedAt IS NULL
+                AND EXISTS (SELECT 1 FROM todayLineTasks w JOIN tasks t ON t.id = w.taskId WHERE w.lineId = todayLines.id AND t.state = 'done')
+                AND NOT EXISTS (SELECT 1 FROM todayLineTasks w JOIN tasks t ON t.id = w.taskId WHERE w.lineId = todayLines.id
+                                AND t.state != 'dropped' AND (t.state != 'done' OR t.updatedAt >= ?))
+                """, arguments: [day])
             try db.execute(sql: "UPDATE goalLines SET pickedAt = NULL WHERE pickedAt < ? AND tickedAt < ?", arguments: [day, day])
             // Done by its work rather than by hand: it holds work, and the last of it was finished before the day began.
             try db.execute(sql: """
@@ -585,6 +672,7 @@ extension FaciendaStore {
                 LEFT JOIN taskGroupMembers m ON m.taskId = t.id LEFT JOIN taskGroups g ON g.id = m.groupId
                 WHERE t.state != 'dropped' AND (t.state != 'done' OR t.updatedAt >= ?)
                 AND NOT EXISTS (SELECT 1 FROM goalLines l WHERE l.taskId = t.id)
+                AND NOT EXISTS (SELECT 1 FROM todayLineTasks w WHERE w.taskId = t.id)
                 AND (t.workspaceId IS NULL OR EXISTS (SELECT 1 FROM workspaces w WHERE w.id = t.workspaceId AND w.removedAt IS NULL))
                 ORDER BY t.updatedAt DESC LIMIT 400
                 """, arguments: [now.addingTimeInterval(-Self.guessWindow)])

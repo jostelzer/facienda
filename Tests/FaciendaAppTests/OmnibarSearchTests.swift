@@ -64,3 +64,63 @@ private func searchStore() throws -> FaciendaStore {
     #expect(await cleared.value == nil)
     #expect(await search.find("?!", in: store, debounce: false)?.hits.isEmpty == true)
 }
+
+/// Words left in the bar search again when a group's sheet folds. They must not hide the task just added there.
+@MainActor @Test func wordsLeftInTheBarNeverHideTasksAddedSince() async throws {
+    let store = try searchStore(), search = OmnibarSearch()
+    let group = try store.createGroup(name: "Lanterns")
+    func add(_ title: String) throws -> FaciendaTask {
+        let task = try store.create(FaciendaTask(title: title))
+        try store.assignGroup(taskId: task.id, groupId: group.id)
+        return task
+    }
+    let match = try add("Lantern colors"), other = try add("Rope lengths")
+    let model = try AppModel(demo: true, seed: false, store: store)
+    model.refresh()
+    func shown() -> Set<String> { Set(model.boardTasks(in: group.id).map(\.id)) }
+    func find(_ words: String) async throws {
+        model.startSearch(words)
+        let found = try #require(await search.find(words, in: store, debounce: false))
+        model.filterBoard(model.narrowsBoard(words, matching: found.boardMatches) ? words : "", matching: found.boardMatches)
+    }
+
+    try await find("colors")
+    #expect(shown() == [match.id])
+    // The sheet lets the search go while it is up, and the same words come back when it folds.
+    model.startSearch("colors"); model.search = ""
+    let added = try add("Sail repairs")
+    model.refresh()
+    try await find("colors")
+    #expect(model.search == "colors" && shown() == [match.id, added.id])
+    // One that arrives while the board is narrowed shows too.
+    let arrived = try add("Anchor chain")
+    model.refresh()
+    #expect(shown() == [match.id, added.id, arrived.id])
+
+    // Other words are a new search, over everything that is here by then.
+    try await find("lengths")
+    #expect(shown() == [other.id])
+    // So are the same words, once the bar has been emptied.
+    try await find("colors")
+    model.startSearch(""); model.search = ""
+    try await find("colors")
+    #expect(shown() == [match.id])
+
+    // Words that found nothing don't narrow the board to the one new task that has them.
+    try await find("zebra")
+    #expect(model.search.isEmpty)
+    let zebra = try add("Zebra chat")
+    model.refresh()
+    try await find("zebra")
+    #expect(model.search.isEmpty && shown() == [match.id, other.id, added.id, arrived.id, zebra.id])
+
+    // Words brought along from another workspace leave the board whole, and end what narrowed it, until they change.
+    try await find("colors")
+    #expect(shown() == [match.id])
+    model.setSearchAside("lengths")
+    #expect(model.search.isEmpty && shown().count == 5)
+    try await find("lengths")
+    #expect(model.search.isEmpty && shown().count == 5)
+    try await find("colors")
+    #expect(shown() == [match.id])
+}
