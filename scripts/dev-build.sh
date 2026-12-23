@@ -23,7 +23,9 @@ if test -n "$run_tests"; then
     # The app's tests live in the Xcode project; the package's own (core, bridge) run under swift test.
     "${xcode[@]}" -only-testing:FaciendaAppTests test
     # Package.resolved also pins the app's packages, which swift test would otherwise drop from it.
-    swift test --disable-automatic-resolution --quiet
+    # Blocking queue tests can starve unrelated async tests on small CI runners.
+    # Run cases one at a time. Each case still exercises its own concurrent work.
+    swift test --disable-automatic-resolution --no-parallel --quiet
     python3 scripts/test_release.py
     # Both run the bundled helpers against a throwaway library, never yours.
     python3 scripts/integration_smoke.py --helpers "$app/Contents/Helpers" --workspace

@@ -169,6 +169,58 @@ import FaciendaBridge
     #expect(model.pendingDispatch(for: task.id)?.id == item.id)
 }
 
+@MainActor @Test func continuingInCodexMovesPastAnUnconfirmedScheduledCheck() async throws {
+    let store = try FaciendaStore(url: FileManager.default.temporaryDirectory.appending(path: "app-check-recovery-\(UUID().uuidString)/tasks.sqlite"))
+    try store.bindCodexDispatcher()
+    let runner = CodexDispatcher.runnerId
+    let task = try store.create(FaciendaTask(title: "Track the release", state: .needsMe))
+    try store.link(ThreadLink(taskId: task.id, codexThreadId: "owner"))
+    let plan = try store.planCheck(taskId: task.id, threadId: "owner", expectedRevision: 0,
+        nextCheck: Date().addingTimeInterval(-60), purpose: "Check review", reason: "Release pending", waitingOn: "Review",
+        now: Date().addingTimeInterval(-120))
+    try store.enqueueDueChecks(runnerId: runner, now: plan.nextCheck)
+    let item = try #require(try store.claimDispatch(runnerId: runner))
+    _ = try store.beginDispatch(item.id, runnerId: runner)
+    try store.prepareCodexQueue(item.id, runnerId: runner, threadId: "owner")
+    try store.recordCodexQueue(item.id, runnerId: runner, queuedSubmissionId: "receipt")
+    try store.deferDispatch(item.id, runnerId: runner, reason: "Left the queue", blocked: true)
+    let paused = try #require(try store.checkPlan(task.id))
+    let bridge = CodexBridge()
+    let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appending(path: "FaciendaBridgeTests/Fixtures/dispatcher.py")
+    try await bridge.connect(executable: "/usr/bin/python3", arguments: [fixture.path])
+    let model = try AppModel(store: store, codex: CodexConnection(bridge: bridge))
+    model.connected = true
+    let parked = try #require(model.recoveryDispatch(for: task.id))
+    await model.findDelivery(parked)
+    #expect(model.recoveryDispatch(for: task.id) != nil)
+    // The user carried on in the same chat. Its live turn reads as interrupted from another app server.
+    let message: JSONValue = .object(["type": .string("userMessage"), "content": .array([
+        .object(["type": .string("text"), "text": .string("How is the release going?")])
+    ])])
+    let started = Date().addingTimeInterval(10)
+    let turn: JSONValue = .object(["id": .string("new"), "status": .string("interrupted"),
+        "startedAt": .number(started.timeIntervalSince1970), "items": .array([message])])
+    _ = try await bridge.request("fixture/setTurns", params: .object(["turns": .array([turn])]))
+    let marker = JSONValue.object(["type": .string("text"), "text": .string("Facienda dispatch: \(item.id)\nScheduled check")])
+    _ = try await bridge.request("thread/queue/add", params: .object([
+        "threadId": .string("owner"), "clientUserMessageId": .string(item.id), "input": .array([marker])
+    ]))
+    await model.findDelivery(parked)
+    #expect(model.recoveryDispatch(for: task.id) != nil)
+    _ = try await bridge.request("fixture/remove")
+    try store.observe(threadId: "owner", status: "active", source: .hook, verified: true)
+    model.chatEnds[task.id] = ChatEnd(said: "How is the release going?", saidAt: started)
+    await model.findParkedDeliveries()
+    #expect(model.recoveryDispatch(for: task.id) == nil)
+    #expect(model.pendingDispatch(for: task.id) == nil)
+    #expect(try model.status(for: store.task(task.id)) == .working)
+    #expect(try store.checkPlan(task.id) == paused && paused.paused)
+    #expect(try store.dispatch(item.id)?.state == "cancelled")
+    #expect(try store.enqueueDispatch(taskId: task.id, message: "Thanks").threadId == "owner")
+    await bridge.disconnect()
+}
+
 @MainActor @Test func cancelReplyKeepsSelectionAndRestoresDraft() throws {
     let store = try FaciendaStore(url: FileManager.default.temporaryDirectory.appending(path: "app-model-\(UUID().uuidString)/tasks.sqlite"))
     let setup = try store.prepareWorkspaceSetup()

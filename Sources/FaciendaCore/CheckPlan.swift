@@ -195,6 +195,26 @@ extension FaciendaStore {
         }
     }
 
+    /// Once the user carries on in Codex past a blocked check, its old plan revision can no longer report.
+    /// Retire only that delivery, keeping the paused plan and the chat's current state.
+    public func withdrawOvertakenCheck(_ item: NativeDispatch, userMessageAt: Date) throws -> Bool {
+        try write { db in
+            guard var check = try NativeDispatch.fetchOne(db, key: item.id),
+                  check.kind == "check", check.agent == .codex, check.state == "dispatching",
+                  check.availableAt != nil, check.codexQueueId != nil, check.threadId == item.threadId,
+                  let revision = check.checkRevision, let plan = try CheckPlan.fetchOne(db, key: check.taskId),
+                  plan.threadId == check.threadId, plan.paused, plan.revision > revision,
+                  let blocked = try TaskEvent.fetchOne(db, sql: """
+                      SELECT * FROM events WHERE taskId = ? AND kind = 'dispatch.blocked' AND at >= ? ORDER BY at DESC LIMIT 1
+                      """, arguments: [check.taskId, check.requestedAt]),
+                  userMessageAt > blocked.at else { return false }
+            check.state = "cancelled"
+            try check.update(db)
+            try TaskEvent(taskId: check.taskId, threadId: check.threadId, source: .app, kind: "dispatch.overtaken", payload: check.id).insert(db)
+            return true
+        }
+    }
+
     /// The user wrote in a task's chat in the Codex app while a reply from Facienda still waited for that chat, which
     /// Codex keeps to itself while it shows it. The conversation moved on without the reply, so it is withdrawn rather
     /// than sent late, and the task says so. Facienda's own sends are already dispatching when their turn starts.

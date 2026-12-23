@@ -9,6 +9,8 @@ public enum DeliveryFinder {
         public var chats: [CodexThread]
         /// Every chat active since the delivery was requested was read.
         public var complete: Bool
+        /// When the user last wrote in a check's own chat, only if the check is absent from both chat and queue.
+        public var userMessageAt: Date?
     }
 
     /// The runner's own chat is skipped: its create/send call carries the same marker.
@@ -22,7 +24,11 @@ public enum DeliveryFinder {
             if conversation.containsDelivery(dispatch.id) { return Result(chats: [thread], complete: true) }
             // An accepted queued message can still start. Absence from history alone never permits "send again".
             let pending = try await CodexAppDelivery.queued(dispatch, bridge: bridge)
-            return Result(chats: [], complete: pending == nil && dispatch.codexQueuePreparedAt == nil)
+            var result = Result(chats: [], complete: pending == nil && dispatch.codexQueuePreparedAt == nil)
+            if pending == nil, dispatch.kind == "check", dispatch.availableAt != nil {
+                result.userMessageAt = ChatEnd(conversation, originalRequest: "", dispatches: [dispatch]).saidAt
+            }
+            return result
         }
         // Listing is newest first.
         let since = sent.timeIntervalSince1970

@@ -310,6 +310,17 @@ private func deliveringStart(_ store: FaciendaStore, _ task: FaciendaTask) throw
     #expect(try store.userRestartNote(for: resent)?.contains("invalid arguments") == true)
 }
 
+@Test func aRetryInTheSameMillisecondAsABlockUsesInsertionOrder() throws {
+    let store = try runnerStore(), task = try store.create(FaciendaTask(title: "Question"))
+    let item = try store.enqueueDispatch(taskId: task.id)
+    let at = Date().addingTimeInterval(1)
+    try store.record(TaskEvent(taskId: task.id, source: .app, kind: "dispatch.blocked", payload: "first block", at: at))
+    try store.record(TaskEvent(taskId: task.id, source: .user, kind: "dispatch.recovery", payload: "\(item.id): retry", at: at))
+    #expect(try store.userRestartNote(for: item)?.contains("first block") == true)
+    try store.record(TaskEvent(taskId: task.id, source: .app, kind: "dispatch.blocked", payload: "second block", at: at))
+    #expect(try store.userRestartNote(for: item) == nil)
+}
+
 @Test func turnTypedInCodexWithdrawsAReplyStillWaitingForTheChat() throws {
     let store = try runnerStore(), task = try store.create(FaciendaTask(title: "Say hello"))
     try store.bindRunner(threadId: "runner", automationId: nil)

@@ -381,9 +381,17 @@ extension FaciendaStore {
     /// When the user sends a delivery again after the runner blocked one for this task, the runner must not
     /// read that old block, or the brief it left, as a reason to block again.
     public func userRestartNote(for item: NativeDispatch) throws -> String? {
-        guard let blocked = try latestEvent(taskId: item.taskId, kind: "dispatch.blocked") else { return nil }
-        let resent = try events(taskId: item.taskId).contains { event in
-            event.source == .user && event.at > blocked.at
+        // A block and a retry can share a stored millisecond. Break ties in insertion order.
+        let history = try db.read { db in
+            try TaskEvent.fetchAll(db, sql: """
+                SELECT * FROM events WHERE taskId = ? AND kind IN ('dispatch.blocked', 'dispatch.queued', 'dispatch.recovery')
+                ORDER BY at DESC, rowid DESC
+                """, arguments: [item.taskId])
+        }
+        guard let index = history.firstIndex(where: { $0.kind == "dispatch.blocked" }) else { return nil }
+        let blocked = history[index]
+        let resent = history[..<index].contains { event in
+            event.source == .user
                 && ((event.kind == "dispatch.queued" && event.payload == item.id) || (event.kind == "dispatch.recovery" && event.payload.hasPrefix(item.id + ":")))
         }
         guard resent else { return nil }

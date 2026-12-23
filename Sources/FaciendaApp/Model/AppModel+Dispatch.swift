@@ -87,15 +87,18 @@ extension AppModel {
         if search.provedMissing { return "Facienda checked every chat since this was sent and none received it." + checkNote }
         return "Facienda could not read every chat since this was sent, and found it in none it could read." + checkNote
     }
-    /// Looks again for parked deliveries no search has covered in the last ten minutes.
+    /// Look again after ten minutes, or sooner if the user continued a blocked check's chat.
     func findParkedDeliveries() async {
         for item in nativeDispatches where item.state == "dispatching" && item.availableAt != nil && item.agent != .claude {
-            if let last = deliverySearches[item.id], last.searching || Date().timeIntervalSince(last.at) < 600 { continue }
+            if let last = deliverySearches[item.id] {
+                let continued = item.kind == "check" && (chatEnds[item.taskId]?.saidAt ?? .distantPast) > last.at
+                if last.searching || (!continued && Date().timeIntervalSince(last.at) < 600) { continue }
+            }
             await findDelivery(item)
         }
     }
-    /// One exact marker match proves the delivery happened, so that chat is linked straight away.
-    /// Anything else waits for the user: no match is weaker evidence than a match.
+    /// One exact marker match proves the delivery happened. A paused check the user has since written past
+    /// can step aside without claiming it arrived. Everything else waits for the user.
     func findDelivery(_ item: NativeDispatch) async {
         guard connected, !demo, deliverySearches[item.id]?.searching != true else { return }
         deliverySearches[item.id] = DeliverySearch()
@@ -103,11 +106,14 @@ extension AppModel {
             let result = try await DeliveryFinder.find(item, runnerThreadId: nativeRunner?.threadId, bridge: bridge)
             if result.chats.count == 1, let chat = result.chats.first {
                 try store.acknowledgeRecoveredDispatch(item.id, threadId: chat.id, status: status(of: chat), source: .app)
-                deliverySearches[item.id] = nil
-                refresh()
-                return
+            } else {
+                guard let at = result.userMessageAt, try store.withdrawOvertakenCheck(item, userMessageAt: at) else {
+                    deliverySearches[item.id] = DeliverySearch(searching: false, chats: result.chats, complete: result.complete)
+                    return
+                }
             }
-            deliverySearches[item.id] = DeliverySearch(searching: false, chats: result.chats, complete: result.complete)
+            deliverySearches[item.id] = nil
+            refresh()
         } catch is CancellationError { deliverySearches[item.id] = nil }
         catch { deliverySearches[item.id] = DeliverySearch(searching: false, error: error.localizedDescription) }
     }
